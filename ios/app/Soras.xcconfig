@@ -1,0 +1,3 @@
+#include "Local.xcconfig"
+CODE_SIGN_STYLE = Automatic
+PRODUCT_BUNDLE_IDENTIFIER = app.soras.phone.$(DEVELOPMENT_TEAM)

@@ -1,0 +1,714 @@
+diff --git a/Limelight/AppDelegate.m b/Limelight/AppDelegate.m
+index 771caaa..1b3c2df 100644
+--- a/Limelight/AppDelegate.m
++++ b/Limelight/AppDelegate.m
+@@ -9,6 +9,7 @@
+ #import "AppDelegate.h"
+ 
+ #include "Limelight.h"
++#import "Moonlight-Swift.h"
+ 
+ @implementation AppDelegate
+ 
+@@ -34,6 +35,7 @@ static void liLogMessage(const char* format, ...)
+ 
+ - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+     LiSetLoggingCallback(liLogMessage);
++    [[SorasLink shared] start];
+     // Home screen shortcuts are delivered to SceneDelegate under the UIScene lifecycle
+     return YES;
+ }
+diff --git a/Limelight/Database/TemporaryHost.h b/Limelight/Database/TemporaryHost.h
+index 3cf5110..16ec825 100644
+--- a/Limelight/Database/TemporaryHost.h
++++ b/Limelight/Database/TemporaryHost.h
+@@ -17,6 +17,7 @@
+ @property (atomic, nullable, retain) NSString * currentGame;
+ @property (atomic) unsigned short httpsPort;
+ @property (atomic) BOOL isNvidiaServerSoftware;
++@property (atomic) BOOL virtualDisplay;   // Soras: Apollo can give the stream a display of its own
+ 
+ @property (atomic, nullable, retain) NSData *serverCert;
+ @property (atomic, nullable, retain) NSString *address;
+diff --git a/Limelight/Input/Moonlight-Bridging-Header.h b/Limelight/Input/Moonlight-Bridging-Header.h
+index 1b2cb5d..d434c40 100644
+--- a/Limelight/Input/Moonlight-Bridging-Header.h
++++ b/Limelight/Input/Moonlight-Bridging-Header.h
+@@ -2,3 +2,4 @@
+ //  Use this file to import your target's public headers that you would like to expose to Swift.
+ //
+ 
++#include "Limelight.h"
+diff --git a/Limelight/Limelight-Info.plist b/Limelight/Limelight-Info.plist
+index d3b1463..f8069da 100644
+--- a/Limelight/Limelight-Info.plist
++++ b/Limelight/Limelight-Info.plist
+@@ -9,7 +9,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>${PRODUCT_NAME}</string>
++	<string>Soras</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>${EXECUTABLE_NAME}</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -53,7 +53,7 @@
+ 		<string>_nvstream._tcp</string>
+ 	</array>
+ 	<key>NSLocalNetworkUsageDescription</key>
+-	<string>Moonlight uses the local network to connect to your gaming PC for streaming.</string>
++	<string>Soras uses the local network to find your gaming PC and stream from it.</string>
+ 	<key>UIApplicationSupportsIndirectInputEvents</key>
+ 	<true/>
+ 	<key>UILaunchStoryboardName</key>
+diff --git a/Limelight/Network/HttpManager.m b/Limelight/Network/HttpManager.m
+index f596630..dc5a618 100644
+--- a/Limelight/Network/HttpManager.m
++++ b/Limelight/Network/HttpManager.m
+@@ -355,7 +355,7 @@
+     // indicated by a negative version in the last field.
+     int fps = (config.frameRate > 60 && ![config.appVersion containsString:@".-"]) ? 0 : config.frameRate;
+     
+-    NSString* urlString = [NSString stringWithFormat:@"%@/%@?uniqueid=%@&appid=%@&mode=%dx%dx%d&additionalStates=1&sops=%d&rikey=%@&rikeyid=%d%@&localAudioPlayMode=%d&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=%d%s",
++    NSString* urlString = [NSString stringWithFormat:@"%@/%@?uniqueid=%@&appid=%@&mode=%dx%dx%d&additionalStates=1&sops=%d&rikey=%@&rikeyid=%d%@&localAudioPlayMode=%d&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=%d%@%s",
+                            _baseHTTPSURL, verb, _uniqueId,
+                            config.appID,
+                            config.width, config.height, fps,
+@@ -366,6 +366,7 @@
+                            SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(config.audioConfiguration),
+                            config.gamepadMask, config.gamepadMask,
+                            !config.multiController ? 1 : 0,
++                           config.virtualDisplay ? @"&virtualDisplay=1" : @"",
+                            LiGetLaunchUrlQueryParameters()];
+     Log(LOG_I, @"Requesting: %@", urlString);
+     // This blocks while the app is launching
+diff --git a/Limelight/Network/ServerInfoResponse.m b/Limelight/Network/ServerInfoResponse.m
+index e210369..27f5b7d 100644
+--- a/Limelight/Network/ServerInfoResponse.m
++++ b/Limelight/Network/ServerInfoResponse.m
+@@ -88,6 +88,9 @@
+     // GFE uses the Mjolnir codename in their state enum values
+     host.isNvidiaServerSoftware = [state containsString:@"MJOLNIR"];
+     
++    host.virtualDisplay = [[self getStringTag:@"VirtualDisplayCapable"] isEqualToString:@"true"] &&
++                          [[self getStringTag:@"VirtualDisplayDriverReady"] isEqualToString:@"true"];
++    
+     NSInteger pairStatus;
+     if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]) {
+         host.pairState = pairStatus ? PairStatePaired : PairStateUnpaired;
+diff --git a/Limelight/Stream/Connection.m b/Limelight/Stream/Connection.m
+index cad9938..ab1fb60 100644
+--- a/Limelight/Stream/Connection.m
++++ b/Limelight/Stream/Connection.m
+@@ -7,6 +7,7 @@
+ //
+ 
+ #import "Connection.h"
++#import "Moonlight-Swift.h"
+ #import "Utils.h"
+ 
+ #import <VideoToolbox/VideoToolbox.h>
+@@ -40,7 +41,6 @@ static video_stats_t currentVideoStats;
+ static video_stats_t lastVideoStats;
+ static NSLock* videoStatsLock;
+ 
+-static SDL_AudioStream* audioStream;
+ static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
+ static void* audioBuffer;
+ static int audioFrameSize;
+@@ -57,14 +57,14 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
+     return 0;
+ }
+ 
++// Soras: the picture is only on the Mac. The phone decodes nothing, which saves heat and battery,
++// and lets the PC send AV1, which this phone could not decode.
+ void DrStart(void)
+ {
+-    [renderer start];
+ }
+ 
+ void DrStop(void)
+ {
+-    [renderer stop];
+ }
+ 
+ -(BOOL) getVideoStats:(video_stats_t*)stats
+@@ -133,14 +133,6 @@ void DrStop(void)
+ 
+ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+ {
+-    int offset = 0;
+-    int ret;
+-    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
+-    if (data == NULL) {
+-        // A frame was lost due to OOM condition
+-        return DR_NEED_IDR;
+-    }
+-    
+     CFTimeInterval now = CACurrentMediaTime();
+     if (!lastFrameNumber) {
+         currentVideoStats.startTime = now;
+@@ -155,6 +147,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+             lastVideoStats = currentVideoStats;
+             [videoStatsLock unlock];
+             
++            uint32_t rtt = 0, variance = 0;
++            LiGetEstimatedRttInfo(&rtt, &variance);
++            int timed = currentVideoStats.framesWithHostProcessingLatency;
++            [[SorasLink shared] sendStatsWithRtt:rtt variance:variance
++                                            host:timed ? currentVideoStats.totalHostProcessingLatency / timed : 0
++                                         hostMin:currentVideoStats.minHostProcessingLatency
++                                         hostMax:currentVideoStats.maxHostProcessingLatency
++                                        received:currentVideoStats.receivedFrames
++                                            lost:currentVideoStats.networkDroppedFrames];
++            
+             memset(&currentVideoStats, 0, sizeof(currentVideoStats));
+             currentVideoStats.startTime = now;
+         }
+@@ -181,63 +183,48 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+     currentVideoStats.receivedFrames++;
+     currentVideoStats.totalFrames++;
+ 
+-    PLENTRY entry = decodeUnit->bufferList;
+-    while (entry != NULL) {
+-        // Submit parameter set NALUs directly since no copy is required by the decoder
+-        if (entry->bufferType != BUFFER_TYPE_PICDATA) {
+-            ret = [renderer submitDecodeBuffer:(unsigned char*)entry->data
+-                                        length:entry->length
+-                                    bufferType:entry->bufferType
+-                                     decodeUnit:decodeUnit];
+-            if (ret != DR_OK) {
+-                free(data);
+-                return ret;
++    // Soras: the frame goes to the Mac as it came from the PC. Parameter sets (VPS, SPS, PPS) are units
++    // of their own before the picture. Unit: [u32 BE length][u8 flags: bit0 key frame, bits1-2 codec][data]
++    BOOL key = decodeUnit->frameType == FRAME_TYPE_IDR;
++    int codec = (activeVideoFormat & VIDEO_FORMAT_MASK_AV1) ? 0 : (activeVideoFormat & VIDEO_FORMAT_MASK_H264) ? 1 : 2;
++    int units = 1;
++    for (PLENTRY e = decodeUnit->bufferList; e != NULL; e = e->next) {
++        units += e->bufferType != BUFFER_TYPE_PICDATA;
++    }
++    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength + units * 5);
++    if (data == NULL) {
++        return DR_NEED_IDR;
++    }
++    int offset = 0, picture = -1;
++    for (PLENTRY e = decodeUnit->bufferList; e != NULL; e = e->next) {
++        BOOL isPicture = e->bufferType == BUFFER_TYPE_PICDATA;
++        int start = offset;
++        if (!isPicture || picture < 0) {
++            offset += 5;
++            if (isPicture) {
++                picture = start;
+             }
+         }
+-        else {
+-            memcpy(&data[offset], entry->data, entry->length);
+-            offset += entry->length;
+-        }
+-
+-        entry = entry->next;
++        memcpy(&data[offset], e->data, e->length);
++        offset += e->length;
++        int unit = isPicture ? picture : start;
++        uint32_t length = htonl(offset - unit - 5);
++        memcpy(&data[unit], &length, 4);
++        data[unit + 4] = (key ? 1 : 0) | (codec << 1);
+     }
+-
+-    // This function will take our picture data buffer
+-    return [renderer submitDecodeBuffer:data
+-                                 length:offset
+-                             bufferType:BUFFER_TYPE_PICDATA
+-                             decodeUnit:decodeUnit];
++    BOOL ok = [[SorasLink shared] sendVideo:data length:offset key:key];
++    free(data);
++    return ok ? DR_OK : DR_NEED_IDR;
+ }
+ 
+ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
+ {
++    // Soras: the sound goes to the Mac, so the phone opens no audio device
+     int err;
+-    SDL_AudioSpec want;
+-    char samplesPerFrame[16];
+-    
+-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+-        Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
+-        return -1;
+-    }
+-
+-    snprintf(samplesPerFrame, sizeof(samplesPerFrame), "%d", opusConfig->samplesPerFrame);
+-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, samplesPerFrame);
+-        
+-    SDL_zero(want);
+-    want.freq = opusConfig->sampleRate;
+-    want.format = SDL_AUDIO_S16;
+-    want.channels = opusConfig->channelCount;
+-
+-    audioStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, NULL, NULL);
+-    if (audioStream == NULL) {
+-        Log(LOG_E, @"Failed to open audio device: %s\n", SDL_GetError());
+-        ArCleanup();
+-        return -1;
+-    }
+     
+     audioConfig = *opusConfig;
+     audioFrameSize = opusConfig->samplesPerFrame * sizeof(short) * opusConfig->channelCount;
+-    audioBuffer = SDL_malloc(audioFrameSize);
++    audioBuffer = malloc(audioFrameSize);
+     if (audioBuffer == NULL) {
+         Log(LOG_E, @"Failed to allocate audio frame buffer");
+         ArCleanup();
+@@ -256,16 +243,6 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
+         return -1;
+     }
+     
+-    // Start playback
+-    if (!SDL_ResumeAudioStreamDevice(audioStream)) {
+-        Log(LOG_E, @"Failed to resume audio device: %s\n", SDL_GetError());
+-        ArCleanup();
+-        return -1;
+-    }
+-    
+-    // Disable lowering volume of other audio streams (SDL sets AVAudioSessionCategoryOptionDuckOthers by default)
+-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+-    
+     return 0;
+ }
+ 
+@@ -276,17 +253,10 @@ void ArCleanup(void)
+         opusDecoder = NULL;
+     }
+     
+-    if (audioStream != NULL) {
+-        SDL_DestroyAudioStream(audioStream);
+-        audioStream = NULL;
+-    }
+-    
+     if (audioBuffer != NULL) {
+-        SDL_free(audioBuffer);
++        free(audioBuffer);
+         audioBuffer = NULL;
+     }
+-    
+-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+ }
+ 
+ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+@@ -302,17 +272,7 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+     decodeLen = opus_multistream_decode(opusDecoder, (unsigned char *)sampleData, sampleLength,
+                                         (short*)audioBuffer, audioConfig.samplesPerFrame, 0);
+     if (decodeLen > 0) {
+-        // Provide backpressure on the queue to ensure too many frames don't build up
+-        // in SDL's audio queue.
+-        while (SDL_GetAudioStreamQueued(audioStream) / audioFrameSize > 10) {
+-            SDL_Delay(1);
+-        }
+-        
+-        if (!SDL_PutAudioStreamData(audioStream,
+-                                    audioBuffer,
+-                                    (int)(sizeof(short) * decodeLen * audioConfig.channelCount))) {
+-            Log(LOG_E, @"Failed to queue audio sample: %s\n", SDL_GetError());
+-        }
++        [[SorasLink shared] sendAudio:audioBuffer length:sizeof(short) * decodeLen * audioConfig.channelCount];
+     }
+ }
+ 
+@@ -469,8 +429,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
+     _drCallbacks.setup = DrDecoderSetup;
+     _drCallbacks.start = DrStart;
+     _drCallbacks.stop = DrStop;
+-    _drCallbacks.capabilities = CAPABILITY_PULL_RENDERER |
+-                                CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
++    _drCallbacks.submitDecodeUnit = DrSubmitDecodeUnit;
++    // Soras: not pulled on the screen's refresh. Moonlight's decoder thread hands over each frame when it is
++    // complete, and asks the PC for a key frame when the Mac falls too far behind.
++    _drCallbacks.capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
+                                 CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+ 
+     LiInitializeAudioCallbacks(&_arCallbacks);
+diff --git a/Limelight/Stream/StreamConfiguration.h b/Limelight/Stream/StreamConfiguration.h
+index e912b57..28df70c 100644
+--- a/Limelight/Stream/StreamConfiguration.h
++++ b/Limelight/Stream/StreamConfiguration.h
+@@ -31,5 +31,6 @@
+ @property BOOL multiController;
+ @property BOOL useFramePacing;
+ @property NSData* serverCert;
++@property BOOL virtualDisplay;
+ 
+ @end
+diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
+index 89e25b3..b50888e 100644
+--- a/Limelight/ViewControllers/MainFrameViewController.m
++++ b/Limelight/ViewControllers/MainFrameViewController.m
+@@ -26,6 +26,8 @@
+ #import "TemporaryApp.h"
+ #import "IdManager.h"
+ #import "ConnectionHelper.h"
++#import "AppAssetResponse.h"
++#import "Moonlight-Swift.h"
+ 
+ #if !TARGET_OS_TV
+ #import "SettingsViewController.h"
+@@ -37,6 +39,9 @@
+ 
+ #include <Limelight.h>
+ 
++@interface MainFrameViewController () <SorasBrowser>
++@end
++
+ @implementation MainFrameViewController {
+     NSOperationQueue* _opQueue;
+     TemporaryHost* _selectedHost;
+@@ -771,6 +776,173 @@ static NSMutableSet* hostList;
+         VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) && (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0) {
+         _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN10;
+     }
++    
++    // Soras: the Mac shows the stream, so its screen and decoder count, not the phone's.
++    // "Auto" offers AV1 first; choosing HEVC or H.264 in the settings leaves AV1 out.
++    _streamConfig.width = 3456;
++    _streamConfig.height = 2234;
++    _streamConfig.frameRate = 120;
++    _streamConfig.bitRate = 80000;
++    _streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
++    _streamConfig.playAudioOnPC = NO;
++    _streamConfig.virtualDisplay = app.host.virtualDisplay;
++    _streamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
++    if (streamSettings.preferredCodec != CODEC_PREF_H264) {
++        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
++    }
++    if (streamSettings.preferredCodec == CODEC_PREF_AUTO || streamSettings.preferredCodec == CODEC_PREF_AV1) {
++        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
++    }
++    [[SorasLink shared] streamWillStart:app.host.uuid width:_streamConfig.width height:_streamConfig.height
++                                    fps:_streamConfig.frameRate kbps:_streamConfig.bitRate];
++}
++
++#pragma mark - Soras: the Mac browses this computer list
++
++- (TemporaryHost*) sorasHost:(NSString*)uuid {
++    @synchronized (hostList) {
++        for (TemporaryHost* host in hostList) {
++            if ([host.uuid isEqualToString:uuid]) {
++                return host;
++            }
++        }
++    }
++    return nil;
++}
++
++- (TemporaryApp*) sorasApp:(NSInteger)appId on:(TemporaryHost*)host {
++    for (TemporaryApp* app in host.appList) {
++        if ([app.id integerValue] == appId) {
++            return app;
++        }
++    }
++    return nil;
++}
++
++- (BOOL) sorasReady {
++    return self.navigationController.topViewController == self && [self activeViewController].presentedViewController == nil &&
++        [UIApplication sharedApplication].applicationState == UIApplicationStateActive;
++}
++
++- (NSArray<NSDictionary<NSString*, id>*>*) sorasHosts {
++    NSMutableArray* list = [[NSMutableArray alloc] init];
++    @synchronized (hostList) {
++        for (TemporaryHost* host in [[hostList allObjects] sortedArrayUsingSelector:@selector(compareName:)]) {
++            [list addObject:@{
++                @"uuid": host.uuid ?: @"",
++                @"name": host.name ?: @"",
++                @"state": host.state == StateOnline ? @"ONLINE" : host.state == StateOffline ? @"OFFLINE" : @"UNKNOWN",
++                @"paired": host.pairState == PairStatePaired ? @YES : @NO,
++                @"running": @([host.currentGame integerValue]),
++                @"address": host.activeAddress ?: @"",
++                @"mac": host.mac.length > 0 && ![host.mac isEqualToString:@"00:00:00:00:00:00"] ? @YES : @NO,
++                @"vdisplay": @(host.virtualDisplay),
++            }];
++        }
++    }
++    return list;
++}
++
++- (NSDictionary<NSString*, id>*) sorasApps:(NSString*)uuid {
++    NSMutableDictionary* out = [@{@"type": @"apps", @"host": uuid, @"apps": @[]} mutableCopy];
++    TemporaryHost* host = [self sorasHost:uuid];
++    if (host == nil) {
++        out[@"error"] = @"no such computer";
++        return out;
++    }
++    AppListResponse* response = [ConnectionHelper getAppListForHost:host];
++    if ([response isStatusOk] && [response getAppList] != nil) {
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            [self updateApplist:[response getAppList] forHost:host];
++        });
++    }
++    else {
++        out[@"error"] = response.statusMessage ?: @"no answer";
++    }
++    NSMutableArray* list = [[NSMutableArray alloc] init];
++    for (TemporaryApp* app in [[host.appList allObjects] sortedArrayUsingSelector:@selector(compareName:)]) {
++        [list addObject:@{@"id": @([app.id integerValue]), @"name": app.name ?: @"", @"hdr": @(app.hdrSupported)}];
++    }
++    out[@"apps"] = list;
++    out[@"running"] = @([host.currentGame integerValue]);
++    return out;
++}
++
++- (NSString*) sorasArtPath:(NSString*)uuid app:(NSInteger)appId {
++    TemporaryHost* host = [self sorasHost:uuid];
++    TemporaryApp* app = [self sorasApp:appId on:host];
++    if (app == nil) {
++        return nil;
++    }
++    NSString* path = [AppAssetManager boxArtPathForApp:app];
++    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
++        HttpManager* hMan = [[HttpManager alloc] initWithHost:host];
++        AppAssetResponse* response = [[AppAssetResponse alloc] init];
++        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response withUrlRequest:[hMan newAppAssetRequestWithAppId:app.id]]];
++        if (response.data == nil) {
++            return nil;
++        }
++        [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
++        [response.data writeToFile:path atomically:YES];
++    }
++    return path;
++}
++
++- (NSDictionary<NSString*, id>*) sorasProblem:(NSString*)uuid app:(NSInteger)appId quitOther:(BOOL)quitOther {
++    TemporaryHost* host = [self sorasHost:uuid];
++    if (![self sorasReady]) {
++        return @{@"result": @"notReady"};
++    }
++    if (host == nil) {
++        return @{@"result": @"noComputer"};
++    }
++    if (host.state != StateOnline || host.activeAddress == nil) {
++        return @{@"result": @"offline"};
++    }
++    if (host.pairState != PairStatePaired) {
++        return @{@"result": @"notPaired"};
++    }
++    if ([self sorasApp:appId on:host] == nil) {
++        return @{@"result": @"noComputer"};
++    }
++    NSInteger running = [host.currentGame integerValue];
++    if (running != 0 && running != appId && !quitOther) {
++        return @{@"result": @"busy", @"running": [self findRunningApp:host].name ?: @""};
++    }
++    return nil;
++}
++
++- (void) sorasStart:(NSString*)uuid app:(NSInteger)appId {
++    TemporaryHost* host = [self sorasHost:uuid];
++    TemporaryApp* app = [self sorasApp:appId on:host];
++    if (app == nil) {
++        return;
++    }
++    Log(LOG_I, @"Soras: the Mac starts %@", app.name);
++    [_appManager stopRetrieving];
++    [self prepareToStreamApp:app];
++    [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
++    // computers are not polled during a stream: this app runs from now on
++    host.currentGame = app.id;
++}
++
++- (BOOL) sorasQuit:(NSString*)uuid {
++    TemporaryHost* host = [self sorasHost:uuid];
++    if (host == nil) {
++        return NO;
++    }
++    HttpManager* hMan = [[HttpManager alloc] initWithHost:host];
++    HttpResponse* response = [[HttpResponse alloc] init];
++    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response withUrlRequest:[hMan newQuitAppRequest]]];
++    if (response.statusCode != 200) {
++        return NO;
++    }
++    host.currentGame = @"0";
++    return YES;
++}
++
++- (void) sorasCloseStream {
++    [self.navigationController popToRootViewControllerAnimated:NO];
+ }
+ 
+ - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
+@@ -1123,6 +1295,7 @@ static NSMutableSet* hostList;
+     [self.collectionView addGestureRecognizer:cellLongPress];
+ #endif
+     
++    [SorasLink shared].browser = self;
+     [self retrieveSavedHosts];
+     _discMan = [[DiscoveryManager alloc] initWithHosts:[hostList allObjects] andCallback:self];
+         
+@@ -1346,6 +1519,7 @@ static NSMutableSet* hostList;
+ 
+ - (void)updateHosts {
+     Log(LOG_I, @"Updating hosts...");
++    [[SorasLink shared] changed];
+     [[hostScrollView subviews] makeObjectsPerformSelector:@selector(removeFromSuperview)];
+     UIComputerView* addComp = [[UIComputerView alloc] initForAddWithCallback:self];
+     UIComputerView* compView;
+diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
+index ae3b970..5d040db 100644
+--- a/Limelight/ViewControllers/StreamFrameViewController.m
++++ b/Limelight/ViewControllers/StreamFrameViewController.m
+@@ -12,6 +12,7 @@
+ #import "StreamManager.h"
+ #import "ControllerSupport.h"
+ #import "DataManager.h"
++#import "Moonlight-Swift.h"
+ 
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+@@ -259,8 +260,9 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     // Only cleanup when we're being destroyed
+     if (parent == nil) {
+         [_controllerSupport cleanup];
+-        [UIApplication sharedApplication].idleTimerDisabled = NO;
++        [UIApplication sharedApplication].idleTimerDisabled = YES;   // Soras: never lock while the app is open
+         [_streamMan stopStream];
++        [[SorasLink shared] streamEnded];
+         if (_inactivityTimer != nil) {
+             [_inactivityTimer invalidate];
+             _inactivityTimer = nil;
+@@ -420,12 +422,12 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+ - (void) connectionStarted {
+     Log(LOG_I, @"Connection started");
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        // Leave the spinner spinning until it's obscured by
+-        // the first frame of video.
+-        self->_stageLabel.hidden = YES;
+-        self->_tipLabel.hidden = YES;
+-        
+-        [self->_streamView showOnScreenControls];
++        // Soras: the picture is on the Mac, so the phone only says what is going on
++        [self->_spinner stopAnimating];
++        [self->_stageLabel setText:@"Streaming to your Mac"];
++        [self->_stageLabel sizeToFit];
++        [self.view setNeedsLayout];
++        [[SorasLink shared] streamStarted];
+         
+         [self->_controllerSupport connectionEstablished];
+         
+@@ -446,8 +448,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+     
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        // Allow the display to go to sleep now
+-        [UIApplication sharedApplication].idleTimerDisabled = NO;
++        [UIApplication sharedApplication].idleTimerDisabled = YES;   // Soras: never lock while the app is open
+         
+         NSString* title;
+         NSString* message;
+@@ -507,6 +508,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+             }
+         }
+         
++        if ([[SorasLink shared] streamFailed:message]) {
++            [self returnToMainFrame];
++            return;
++        }
++        
+         UIAlertController* conTermAlert = [UIAlertController alertControllerWithTitle:title
+                                                                               message:message
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+@@ -518,6 +524,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     });
+ 
+     [_streamMan stopStream];
++    [[SorasLink shared] streamEnded];
+ }
+ 
+ - (void) stageStarting:(const char*)stageName {
+@@ -540,8 +547,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        // Allow the display to go to sleep now
+-        [UIApplication sharedApplication].idleTimerDisabled = NO;
++        [UIApplication sharedApplication].idleTimerDisabled = YES;   // Soras: never lock while the app is open
+         
+         NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
+         if (portTestFlags != 0) {
+@@ -553,6 +559,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+             message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
+         }
+         
++        if ([[SorasLink shared] streamFailed:message]) {
++            [self returnToMainFrame];
++            return;
++        }
++        
+         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
+                                                                        message:message
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+@@ -564,14 +575,19 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     });
+     
+     [_streamMan stopStream];
++    [[SorasLink shared] streamEnded];
+ }
+ 
+ - (void) launchFailed:(NSString*)message {
+     Log(LOG_I, @"Launch failed: %@", message);
+     
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        // Allow the display to go to sleep now
+-        [UIApplication sharedApplication].idleTimerDisabled = NO;
++        [UIApplication sharedApplication].idleTimerDisabled = YES;   // Soras: never lock while the app is open
++        
++        if ([[SorasLink shared] streamFailed:message]) {
++            [self returnToMainFrame];
++            return;
++        }
+         
+         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
+                                                                        message:message
+diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
+index a2aca9f..5e4f04f 100644
+--- a/Moonlight.xcodeproj/project.pbxproj
++++ b/Moonlight.xcodeproj/project.pbxproj
+@@ -7,6 +7,9 @@
+ 	objects = {
+ 
+ /* Begin PBXBuildFile section */
++		50A500000000000000000200 /* SorasLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000100 /* SorasLink.swift */; };
++		50A500000000000000000201 /* LoopbackServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000101 /* LoopbackServer.swift */; };
++		50A500000000000000000202 /* Wire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000102 /* Wire.swift */; };
+ 		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
+ 		98181BED2791281100E43572 /* CoreMotion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BEC2791281100E43572 /* CoreMotion.framework */; };
+ 		9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */ = {isa = PBXBuildFile; fileRef = 9819CC13254F107A008A7C8E /* RelativeTouchHandler.m */; };
+@@ -197,6 +200,9 @@
+ /* End PBXCopyFilesBuildPhase section */
+ 
+ /* Begin PBXFileReference section */
++		50A500000000000000000100 /* SorasLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasLink.swift; path = ../ios/app/SorasLink.swift; sourceTree = SOURCE_ROOT; };
++		50A500000000000000000101 /* LoopbackServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LoopbackServer.swift; path = ../ios/usb-proof/Shared/LoopbackServer.swift; sourceTree = SOURCE_ROOT; };
++		50A500000000000000000102 /* Wire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Wire.swift; path = ../ios/usb-proof/Shared/Wire.swift; sourceTree = SOURCE_ROOT; };
+ 		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
+ 		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
+ 		9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConnectionCallbacks.h; sourceTree = "<group>"; };
+@@ -572,6 +578,9 @@
+ 				FB89461B19F646E200339C8A /* StreamManager.m */,
+ 				FB89461C19F646E200339C8A /* VideoDecoderRenderer.h */,
+ 				FB89461D19F646E200339C8A /* VideoDecoderRenderer.m */,
++				50A500000000000000000100 /* SorasLink.swift */,
++				50A500000000000000000101 /* LoopbackServer.swift */,
++				50A500000000000000000102 /* Wire.swift */,
+ 				9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */,
+ 			);
+ 			path = Stream;
+@@ -941,6 +950,9 @@
+ 				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
+ 				FB1A674D2131E65900507771 /* KeyboardSupport.m in Sources */,
+ 				FB89463219F646E200339C8A /* VideoDecoderRenderer.m in Sources */,
++				50A500000000000000000200 /* SorasLink.swift in Sources */,
++				50A500000000000000000201 /* LoopbackServer.swift in Sources */,
++				50A500000000000000000202 /* Wire.swift in Sources */,
+ 				FB290D0419B2C406004C83CF /* AppDelegate.m in Sources */,
+ 				FB9AFD401A7E127D00872C98 /* AppListResponse.m in Sources */,
+ 				FB89463419F646E200339C8A /* Utils.m in Sources */,
