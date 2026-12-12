@@ -188,7 +188,7 @@ final class Receiver {
     }
 
     func adbForward() {
-        guard !TEST_PORTS, let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+        guard !TEST_PORTS, !PhoneTransport.onIPhone, let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
         for port in [PORT, AUDIO_PORT, INPUT_PORT] {
             let p = Process(); p.executableURL = URL(fileURLWithPath: adb)
             p.arguments = ["forward", "tcp:\(port)", "tcp:\(port)"]
@@ -198,21 +198,11 @@ final class Receiver {
     }
 
     func connect() -> Int32 {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var one: Int32 = 1
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
+        let fd = PhoneTransport.open(PORT)
+        guard fd >= 0 else { return -1 }
         // No video for 3 s = stale connection (e.g. cable pulled): recv fails, we reconnect
         var tv = timeval(tv_sec: 3, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        addr.sin_family = sa_family_t(AF_INET); addr.sin_port = PORT.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 { close(fd); return -1 }
         return fd
     }
 
@@ -470,22 +460,6 @@ final class AudioReceiver {
 
     func start() { Thread.detachNewThread { self.loop() } }
 
-    private func connect(_ port: UInt16) -> Int32 {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var one: Int32 = 1
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 { close(fd); return -1 }
-        return fd
-    }
-
     private func readFully(_ fd: Int32, _ n: Int) -> [UInt8]? {
         var buf = [UInt8](repeating: 0, count: n); var got = 0
         while got < n {
@@ -503,7 +477,7 @@ final class AudioReceiver {
     private func loop() {
         while true {
             if muted || paused { Thread.sleep(forTimeInterval: 0.2); continue }
-            let fd = connect(AUDIO_PORT)   // adb forward is set up by the video receiver
+            let fd = PhoneTransport.open(AUDIO_PORT)   // adb forward is set up by the video receiver
             if fd < 0 { Thread.sleep(forTimeInterval: 1); continue }
             guard let hello = readFully(fd, 16), String(bytes: hello[0..<8], encoding: .ascii) == "MOONAUD1" else {
                 close(fd); Thread.sleep(forTimeInterval: 1); continue
@@ -1040,7 +1014,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             if self.mode == .browse { self.browse.linkChanged(linked) }
         }
         // the phone adb sees, for the strip under the first screen's cards
-        linkFeed = scrcpy.$devices.combineLatest(scrcpy.$usb, scrcpy.$usbPhone).sink { [weak self] devices, usb, onCable in
+        linkFeed = scrcpy.$devices.combineLatest(scrcpy.$usb, scrcpy.$usbPhone, IPhoneOnCable.shared.$device).sink { [weak self] devices, usb, onCable, iPhone in
             let d = devices.first { $0.serial == self?.scrcpy.o.serial && $0.ready } ?? devices.first { $0.ready }
             var link = d.map { LauncherLink(model: $0.name, wireless: $0.wireless, cable: $0.wireless ? "" : usb) }
             if link == nil, let waiting = devices.first(where: { $0.state == "unauthorized" }) {
@@ -1051,6 +1025,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
                 // a phone on the cable with USB debugging (or developer options) off: adb cannot see it
                 link = LauncherLink(model: p.name, wireless: false, cable: p.speed, problem: LauncherLink.debuggingOff)
             }
+            if let iPhone, d == nil { link = LauncherLink(model: "iPhone", wireless: false, cable: iPhone.cable) }
             if let self { let s = self.adbPhoneState(devices: devices, onCable: onCable); if self.launcherModel.adbPhone != s { self.launcherModel.adbPhone = s } }
             UpdateCheck.shared.readPhone(serial: d?.serial ?? "")
             if self?.launcherModel.link != link { self?.launcherModel.link = link }

@@ -1016,6 +1016,7 @@ final class PhoneWatch {
         guard !forwarding else { return }
         forwarding = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            IPhoneOnCable.shared.look()
             PhoneWatch.adbForward()
             Thread.sleep(forTimeInterval: 1.5)
             DispatchQueue.main.async { self?.forwarding = false }
@@ -1023,7 +1024,7 @@ final class PhoneWatch {
     }
 
     static func adbForward() {
-        guard !TEST_PORTS, let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+        guard !TEST_PORTS, !PhoneTransport.onIPhone, let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
         for port in [PORT, AUDIO_PORT, INPUT_PORT] {
             let p = Process(); p.executableURL = URL(fileURLWithPath: adb)
             p.arguments = ["forward", "tcp:\(port)", "tcp:\(port)"]
@@ -1035,6 +1036,7 @@ final class PhoneWatch {
     /// Quits the Soras app on the phone completely (am force-stop). A stream that runs ends with it on the
     /// phone; the session on the PC is not ended (that is "세션 종료"). Next time it is opened fresh.
     static func quitApp() {
+        guard !PhoneTransport.onIPhone else { return }   // (iOS: only the user can)
         guard let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
         for pkg in ["app.selenite", "app.selenite.debug"] {
             let p = Process(); p.executableURL = URL(fileURLWithPath: adb)
@@ -1048,6 +1050,7 @@ final class PhoneWatch {
     /// A phone whose screen was switched off is woken first; locked, the app shows over the lock screen
     /// by itself while the Mac is linked (artemis MacLock.java), so no code has to be typed on the phone.
     static func openApp() {
+        guard !PhoneTransport.onIPhone else { return }   // (iOS: only the user can)
         guard let adb = ADB_CANDIDATES.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
         let wake = Process(); wake.executableURL = URL(fileURLWithPath: adb)
         wake.arguments = ["shell", "input", "keyevent", "KEYCODE_WAKEUP"]

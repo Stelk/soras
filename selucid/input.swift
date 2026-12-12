@@ -1,5 +1,5 @@
 // Selucid input: captures Mac keyboard / mouse / game controllers and sends them to the
-// phone (Diana) over adb (127.0.0.1:27302), which forwards them to the PC.
+// phone (Diana) over USB (port 27302; phone_transport.swift), which forwards them to the PC.
 // See InputTap.java for the message format.
 
 import AppKit
@@ -83,7 +83,7 @@ final class InputSender {
         Thread.detachNewThread {
             while true {
                 if self.enabled, self.q.sync(execute: { self.fd }) < 0 {
-                    let s = InputSender.connect(INPUT_PORT)
+                    let s = PhoneTransport.open(INPUT_PORT)
                     if s >= 0 {
                         self.q.sync { self.fd = s }
                         NSLog("Selucid: input connected")
@@ -168,23 +168,6 @@ final class InputSender {
                 NSLog("Selucid: unknown phone message \(t)"); return
             }
         }
-    }
-
-    static func connect(_ port: UInt16) -> Int32 {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var one: Int32 = 1
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 { close(fd); return -1 }
-        return fd
     }
 
     /// Control panel: save new stream settings on the phone and restart the stream

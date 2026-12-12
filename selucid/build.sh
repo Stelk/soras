@@ -36,7 +36,7 @@ for lang in ja de es zh-Hant; do
 done
 # Liquid Glass (chrome.swift) needs macOS 26
 swiftc -O -target arm64-apple-macos26.0 -emit-library -parse-as-library -module-name SelucidCore \
-  -o build/$LIB main.swift input.swift panel_link.swift chrome.swift settings.swift menubar.swift launcher.swift moonlight.swift scrcpy.swift scrcpy_link.swift scrcpy_mirror.swift backdrop.swift glass_stage.swift moonlight_stream.swift theme.swift phone_browse.swift lang.swift lang_*.swift \
+  -o build/$LIB main.swift input.swift panel_link.swift chrome.swift settings.swift menubar.swift launcher.swift moonlight.swift scrcpy.swift scrcpy_link.swift scrcpy_mirror.swift backdrop.swift glass_stage.swift moonlight_stream.swift theme.swift phone_browse.swift lang.swift phone_transport.swift lang_*.swift \
   -import-objc-header net/selucid_net.h "$OBJ/panel_host.o" "$OBJ/boot.o" /opt/homebrew/lib/libenet.a -lc++ \
   -framework AppKit -framework GameController -framework CoreHaptics -framework AVFoundation -framework CoreMedia -framework IOKit -framework ScreenCaptureKit -framework CoreImage \
   -Xlinker -install_name -Xlinker @executable_path/../Frameworks/$LIB \
