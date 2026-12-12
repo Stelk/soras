@@ -1,0 +1,3 @@
+// Your own signing team goes into Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = ABCDE12345
+#include? "Local.xcconfig"
