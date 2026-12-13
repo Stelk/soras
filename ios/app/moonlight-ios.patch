@@ -128,16 +128,18 @@ index 3cf5110..16ec825 100644
  @property (atomic, nullable, retain) NSData *serverCert;
  @property (atomic, nullable, retain) NSString *address;
 diff --git a/Limelight/Input/Moonlight-Bridging-Header.h b/Limelight/Input/Moonlight-Bridging-Header.h
-index 1b2cb5d..4c9389c 100644
+index 1b2cb5d..e215984 100644
 --- a/Limelight/Input/Moonlight-Bridging-Header.h
 +++ b/Limelight/Input/Moonlight-Bridging-Header.h
-@@ -2,3 +2,6 @@
+@@ -2,3 +2,8 @@
  //  Use this file to import your target's public headers that you would like to expose to Swift.
  //
  
 +#include "Limelight.h"
 +#import <Foundation/Foundation.h>
 +#import "StreamConfiguration.h"
++#import <UIKit/UIKit.h>
++#import "Utils.h"
 diff --git a/Limelight/Limelight-Info.plist b/Limelight/Limelight-Info.plist
 index d3b1463..f8069da 100644
 --- a/Limelight/Limelight-Info.plist

@@ -72,7 +72,8 @@ final class SorasLink: NSObject {
     private let video = Link(), audio = Link(), control = Link()
     private var servers: [LoopbackServer] = []
     private let curtain = SorasCurtain()
-    private let path = NWPathMonitor()
+    private let path = NWPathMonitor(), wifi = NWPathMonitor(requiredInterfaceType: .wifi)
+    private var wifiThere = true, pathThere = true   // (recovery queue only)
     private let recovery = DispatchQueue(label: "soras.recovery", qos: .userInitiated)
     private var clock: DispatchSourceTimer?
     private let work = DispatchQueue(label: "soras.browse", qos: .userInitiated, attributes: .concurrent)
@@ -139,14 +140,10 @@ final class SorasLink: NSObject {
         for name in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(open), name: name, object: nil)
         }
-        path.pathUpdateHandler = { [self] p in
-            let cell = p.usesInterfaceType(.cellular) && !p.usesInterfaceType(.wifi), on = p.status == .satisfied
-            state.withLock {
-                if on && cell != cellular { sorasLog("Soras: on %@", cell ? "cellular" : "Wi-Fi"); cellular = cell; networkSince = Wire.now() }
-                if on != online { sorasLog("Soras: network %@", on ? "there" : "gone") }
-                online = on
-            }
-        }
+        // Wi-Fi is watched on its own: with a VPN on, the path in use names the tunnel, not what carries it
+        wifi.pathUpdateHandler = { [self] p in wifiThere = p.status == .satisfied; networkChanged() }
+        path.pathUpdateHandler = { [self] p in pathThere = p.status == .satisfied; networkChanged() }
+        wifi.start(queue: recovery)
         path.start(queue: recovery)
         let t = DispatchSource.makeTimerSource(queue: recovery)
         t.schedule(deadline: .now() + 1, repeating: 1)
@@ -240,6 +237,8 @@ final class SorasLink: NSObject {
 
     func streamStarted() {
         state.withLock { comeback = Comeback(host: streamHost, app: streamApp); macSeen = Wire.now() }
+        let (kbps, cell) = state.withLock { (config.kbps, streamCellular) }
+        sorasLog("Soras: streaming at %d Mbps on %@%@", kbps / 1000, cell ? "cellular" : "Wi-Fi", Utils.isActiveNetworkVPN() ? " with a VPN" : "")
         setStreaming(true)
         // the new session knows none of the controllers the Mac told about before
         state.withLock { pads }.arrived.values.forEach(Self.sendArrival)
@@ -368,6 +367,19 @@ final class SorasLink: NSObject {
             UIDevice.current.isBatteryMonitoringEnabled = true
             sorasLog("Soras: minute: heat %@, battery %d%%, frames %d in %d s, lost %d, Mac %@", heat,
                   Int(UIDevice.current.batteryLevel * 100), m.frames, m.seconds, m.lost, linked ? "there" : "gone")
+        }
+    }
+
+    private func networkChanged() {
+        let cell = !wifiThere
+        state.withLock {
+            if pathThere && cell != cellular {
+                sorasLog("Soras: on %@", cell ? "cellular" : "Wi-Fi")
+                cellular = cell
+                networkSince = Wire.now()
+            }
+            if pathThere != online { sorasLog("Soras: network %@", pathThere ? "there" : "gone") }
+            online = pathThere
         }
     }
 
