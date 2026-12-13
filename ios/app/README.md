@@ -2,6 +2,7 @@
 
 [moonlight-ios](https://github.com/moonlight-stream/moonlight-ios) with Soras's changes: the iPhone receives the
 PC's stream and passes it on to Soras on the Mac through the cable. It shows no picture and plays no sound itself.
+The design is in [`DESIGN.md`](../DESIGN.md).
 
 - `SorasLink.swift`: the three links to the Mac (video, sound, control)
 - `SorasSettings.swift`: the settings the Mac shows and changes
