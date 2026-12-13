@@ -18,6 +18,103 @@ index 771caaa..1b3c2df 100644
      // Home screen shortcuts are delivered to SceneDelegate under the UIScene lifecycle
      return YES;
  }
+diff --git a/Limelight/Crypto/CryptoManager.m b/Limelight/Crypto/CryptoManager.m
+index 6346ef5..0f74dc3 100644
+--- a/Limelight/Crypto/CryptoManager.m
++++ b/Limelight/Crypto/CryptoManager.m
+@@ -9,6 +9,8 @@
+ #import "CryptoManager.h"
+ #import "mkcert.h"
+ 
++#import <Security/Security.h>
++
+ #include <openssl/x509.h>
+ #include <openssl/pem.h>
+ 
+@@ -59,14 +61,51 @@ static NSData* p12 = nil;
+     return ret;
+ }
+ 
++// Soras: the key that lets this phone control the PC is in the Keychain, not in a file
+++ (NSMutableDictionary*) keychainItem:(NSString*)item {
++    return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
++              (__bridge id)kSecAttrService: @"Soras pairing",
++              (__bridge id)kSecAttrAccount: item} mutableCopy];
++}
++
+++ (NSData*) readKeychain:(NSString*)item status:(OSStatus*)status {
++    NSMutableDictionary* query = [self keychainItem:item];
++    query[(__bridge id)kSecReturnData] = @YES;
++    CFTypeRef found = NULL;
++    *status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
++    return *status == errSecSuccess ? (__bridge_transfer NSData*)found : nil;
++}
++
+++ (BOOL) writeKeychain:(NSString*)item data:(NSData*)data {
++    SecItemDelete((__bridge CFDictionaryRef)[self keychainItem:item]);
++    NSMutableDictionary* add = [self keychainItem:item];
++    add[(__bridge id)kSecValueData] = data;
++    add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
++    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
++    if (status != errSecSuccess) {
++        Log(LOG_E, @"Soras: the Keychain did not take %@ (%d)", item, (int)status);
++        return NO;
++    }
++    return [[self readKeychain:item status:&status] isEqualToData:data];
++}
++
+ + (NSData*) readCryptoObject:(NSString*)item {
+ #if TARGET_OS_TV
+     return [[NSUserDefaults standardUserDefaults] dataForKey:item];
+ #else
+-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+-    NSString *documentsDirectory = [paths objectAtIndex:0];
+-    NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
+-    return [NSData dataWithContentsOfFile:file];
++    OSStatus status;
++    NSData* kept = [self readKeychain:item status:&status];
++    if (kept != nil) {
++        return kept;
++    }
++    // from before: a file, which goes once the Keychain surely has it
++    NSString* old = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:item];
++    NSData* data = [NSData dataWithContentsOfFile:old];
++    if (data != nil && status == errSecItemNotFound && [self writeKeychain:item data:data]) {
++        [[NSFileManager defaultManager] removeItemAtPath:old error:nil];
++        Log(LOG_I, @"Soras: moved %@ to the Keychain", item);
++    }
++    return data;
+ #endif
+ }
+ 
+@@ -74,10 +113,7 @@ static NSData* p12 = nil;
+ #if TARGET_OS_TV
+     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
+ #else
+-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+-    NSString *documentsDirectory = [paths objectAtIndex:0];
+-    NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
+-    [data writeToFile:file atomically:NO];
++    [self writeKeychain:item data:data];
+ #endif
+ }
+ 
+@@ -103,6 +139,15 @@ static NSData* p12 = nil;
+ }
+ 
+ + (bool) keyPairExists {
++    // Soras: a Keychain that cannot be read now must not lead to a new key, which would undo the pairing
++    for (NSString* item in @[@"client.key", @"client.p12", @"client.crt"]) {
++        OSStatus status;
++        [self readKeychain:item status:&status];
++        if (status != errSecSuccess && status != errSecItemNotFound) {
++            Log(LOG_E, @"Soras: the Keychain cannot be read (%d)", (int)status);
++            return true;
++        }
++    }
+     bool keyFileExists = [CryptoManager readCryptoObject:@"client.key"] != nil;
+     bool p12FileExists = [CryptoManager readCryptoObject:@"client.p12"] != nil;
+     bool certFileExists = [CryptoManager readCryptoObject:@"client.crt"] != nil;
 diff --git a/Limelight/Database/TemporaryHost.h b/Limelight/Database/TemporaryHost.h
 index 3cf5110..16ec825 100644
 --- a/Limelight/Database/TemporaryHost.h
@@ -625,7 +722,7 @@ index 89e25b3..ad16fd5 100644
      UIComputerView* addComp = [[UIComputerView alloc] initForAddWithCallback:self];
      UIComputerView* compView;
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index ae3b970..5d040db 100644
+index ae3b970..92b6351 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -12,6 +12,7 @@
@@ -636,7 +733,15 @@ index ae3b970..5d040db 100644
  
  #include <sys/socket.h>
  #include <netinet/in.h>
-@@ -259,8 +260,9 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -117,6 +118,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     
+     _streamView = [[StreamView alloc] initWithFrame:self.view.frame];
+     [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
++    _streamView.userInteractionEnabled = NO;   // Soras: the Mac controls the PC, a touch on the phone does not
+     
+ #if TARGET_OS_TV
+     if (!_menuTapGestureRecognizer || !_menuDoubleTapGestureRecognizer || !_playPauseTapGestureRecognizer) {
+@@ -259,8 +261,9 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
      // Only cleanup when we're being destroyed
      if (parent == nil) {
          [_controllerSupport cleanup];
@@ -647,7 +752,15 @@ index ae3b970..5d040db 100644
          if (_inactivityTimer != nil) {
              [_inactivityTimer invalidate];
              _inactivityTimer = nil;
-@@ -420,12 +422,12 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -412,6 +415,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+     }
+     
+     Log(LOG_I, @"User swiped to end stream");
++    [[SorasLink shared] streamLeft];
+     
+     [self returnToMainFrame];
+ }
+@@ -420,12 +424,12 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
  - (void) connectionStarted {
      Log(LOG_I, @"Connection started");
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -666,7 +779,24 @@ index ae3b970..5d040db 100644
          
          [self->_controllerSupport connectionEstablished];
          
-@@ -446,8 +448,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -442,12 +446,24 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+ - (void)connectionTerminated:(int)errorCode {
+     Log(LOG_I, @"Connection terminated: %d", errorCode);
+     
++    // Soras: a stream that broke off is started again, and the Mac keeps its last picture until then
++    if (errorCode == ML_ERROR_GRACEFUL_TERMINATION) {
++        [[SorasLink shared] streamLeft];
++    }
++    else if ([[SorasLink shared] streamBroke]) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self returnToMainFrame];
++        });
++        [_streamMan stopStream];
++        [[SorasLink shared] streamEnded];
++        return;
++    }
++    
+     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
      
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -676,7 +806,7 @@ index ae3b970..5d040db 100644
          
          NSString* title;
          NSString* message;
-@@ -507,6 +508,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -507,6 +523,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
              }
          }
          
@@ -688,7 +818,7 @@ index ae3b970..5d040db 100644
          UIAlertController* conTermAlert = [UIAlertController alertControllerWithTitle:title
                                                                                message:message
                                                                         preferredStyle:UIAlertControllerStyleAlert];
-@@ -518,6 +524,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -518,6 +539,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
      });
  
      [_streamMan stopStream];
@@ -696,7 +826,7 @@ index ae3b970..5d040db 100644
  }
  
  - (void) stageStarting:(const char*)stageName {
-@@ -540,8 +547,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -540,8 +562,7 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
  
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -706,7 +836,7 @@ index ae3b970..5d040db 100644
          
          NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
          if (portTestFlags != 0) {
-@@ -553,6 +559,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -553,6 +574,11 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
              message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
          }
          
@@ -718,7 +848,7 @@ index ae3b970..5d040db 100644
          UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
                                                                         message:message
                                                                  preferredStyle:UIAlertControllerStyleAlert];
-@@ -564,14 +575,19 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
+@@ -564,14 +590,19 @@ static const CGFloat MIN_EXIT_SWIPE_DISTANCE = 100;
      });
      
      [_streamMan stopStream];
@@ -741,47 +871,51 @@ index ae3b970..5d040db 100644
          UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
                                                                         message:message
 diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
-index a2aca9f..7c037a2 100644
+index a2aca9f..bf6e273 100644
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
-@@ -7,6 +7,10 @@
+@@ -7,6 +7,11 @@
  	objects = {
  
  /* Begin PBXBuildFile section */
 +		50A500000000000000000200 /* SorasLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000100 /* SorasLink.swift */; };
++		50A500000000000000000204 /* SorasCurtain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000104 /* SorasCurtain.swift */; };
 +		50A500000000000000000203 /* SorasSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000103 /* SorasSettings.swift */; };
 +		50A500000000000000000201 /* LoopbackServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000101 /* LoopbackServer.swift */; };
 +		50A500000000000000000202 /* Wire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000102 /* Wire.swift */; };
  		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
  		98181BED2791281100E43572 /* CoreMotion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BEC2791281100E43572 /* CoreMotion.framework */; };
  		9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */ = {isa = PBXBuildFile; fileRef = 9819CC13254F107A008A7C8E /* RelativeTouchHandler.m */; };
-@@ -197,6 +201,10 @@
+@@ -197,6 +202,11 @@
  /* End PBXCopyFilesBuildPhase section */
  
  /* Begin PBXFileReference section */
 +		50A500000000000000000100 /* SorasLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasLink.swift; path = ../ios/app/SorasLink.swift; sourceTree = SOURCE_ROOT; };
++		50A500000000000000000104 /* SorasCurtain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasCurtain.swift; path = ../ios/app/SorasCurtain.swift; sourceTree = SOURCE_ROOT; };
 +		50A500000000000000000103 /* SorasSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasSettings.swift; path = ../ios/app/SorasSettings.swift; sourceTree = SOURCE_ROOT; };
 +		50A500000000000000000101 /* LoopbackServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LoopbackServer.swift; path = ../ios/usb-proof/Shared/LoopbackServer.swift; sourceTree = SOURCE_ROOT; };
 +		50A500000000000000000102 /* Wire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Wire.swift; path = ../ios/usb-proof/Shared/Wire.swift; sourceTree = SOURCE_ROOT; };
  		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
  		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
  		9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConnectionCallbacks.h; sourceTree = "<group>"; };
-@@ -572,6 +580,10 @@
+@@ -572,6 +582,11 @@
  				FB89461B19F646E200339C8A /* StreamManager.m */,
  				FB89461C19F646E200339C8A /* VideoDecoderRenderer.h */,
  				FB89461D19F646E200339C8A /* VideoDecoderRenderer.m */,
 +				50A500000000000000000100 /* SorasLink.swift */,
++				50A500000000000000000104 /* SorasCurtain.swift */,
 +				50A500000000000000000103 /* SorasSettings.swift */,
 +				50A500000000000000000101 /* LoopbackServer.swift */,
 +				50A500000000000000000102 /* Wire.swift */,
  				9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */,
  			);
  			path = Stream;
-@@ -941,6 +953,10 @@
+@@ -941,6 +956,11 @@
  				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
  				FB1A674D2131E65900507771 /* KeyboardSupport.m in Sources */,
  				FB89463219F646E200339C8A /* VideoDecoderRenderer.m in Sources */,
 +				50A500000000000000000200 /* SorasLink.swift in Sources */,
++				50A500000000000000000204 /* SorasCurtain.swift in Sources */,
 +				50A500000000000000000203 /* SorasSettings.swift in Sources */,
 +				50A500000000000000000201 /* LoopbackServer.swift in Sources */,
 +				50A500000000000000000202 /* Wire.swift in Sources */,

@@ -6,10 +6,12 @@ import Foundation
 /// What the stream is made with. Saved on the phone.
 struct SorasStream: Equatable {
     var width = 3456, height = 2234, fps = 120, kbps = 80_000
+    var cellKbps = 20_000      // the bitrate on cellular
     var codec = "auto"         // auto, hevc, h264
     var swapAltWin = false
 
     static let kbpsRange = 5_000...150_000   // (above that, a USB 2 cable adds delay)
+    static let cellRange = 2_000...80_000
 
     static func saved() -> SorasStream {
         let d = UserDefaults.standard
@@ -19,6 +21,7 @@ struct SorasStream: Equatable {
             s.height = v["height"] as? Int ?? s.height
             s.fps = v["fps"] as? Int ?? s.fps
             s.kbps = v["kbps"] as? Int ?? s.kbps
+            s.cellKbps = v["cellKbps"] as? Int ?? s.cellKbps
             s.codec = v["codec"] as? String ?? s.codec
             s.swapAltWin = v["swapAltWin"] as? Bool ?? s.swapAltWin
         }
@@ -26,7 +29,7 @@ struct SorasStream: Equatable {
     }
 
     func save() {
-        UserDefaults.standard.set(["width": width, "height": height, "fps": fps, "kbps": kbps, "codec": codec, "swapAltWin": swapAltWin],
+        UserDefaults.standard.set(["width": width, "height": height, "fps": fps, "kbps": kbps, "cellKbps": cellKbps, "codec": codec, "swapAltWin": swapAltWin],
                                   forKey: "sorasStream")
     }
 
@@ -41,10 +44,17 @@ struct SorasStream: Equatable {
         fps = f
         return true
     }
-    mutating func setKbps(_ k: Int) { kbps = min(max(k, Self.kbpsRange.lowerBound), Self.kbpsRange.upperBound) }
+    mutating func setKbps(_ k: Int, cellular: Bool = false) {
+        let range = cellular ? Self.cellRange : Self.kbpsRange, v = min(max(k, range.lowerBound), range.upperBound)
+        if cellular { cellKbps = v } else { kbps = v }
+    }
+    /// As a stream on this network uses it: kbps is the bitrate there
+    func on(cellular: Bool) -> SorasStream { var s = self; if cellular { s.kbps = cellKbps }; return s }
 
     /// The stream has to start again
-    func needsRestart(from o: SorasStream) -> Bool { needsQuit(from: o) || kbps != o.kbps || codec != o.codec }
+    func needsRestart(from o: SorasStream, cellular: Bool) -> Bool {
+        needsQuit(from: o) || on(cellular: cellular).kbps != o.on(cellular: cellular).kbps || codec != o.codec
+    }
     /// The PC keeps the old picture size and rate for a session that goes on, so that one has to end
     func needsQuit(from o: SorasStream) -> Bool { width != o.width || height != o.height || fps != o.fps }
 }
@@ -56,6 +66,7 @@ final class SorasSettings {
     /// What the answer needs to know of the stream, and what "apply" does
     struct Host {
         var streaming: Bool
+        var cellular: Bool
         /// Uses the new settings; true when the stream is started again for them
         var apply: (_ new: SorasStream, _ old: SorasStream) -> Bool
     }
@@ -78,7 +89,7 @@ final class SorasSettings {
                      "msg": changes == 0 ? "Nothing to save" : "Saved"]
         default: return ["ok": false, "error": "The iPhone does not know this request"]
         }
-        var out = state(host.streaming)
+        var out = state(host)
         if let problem { out["error"] = problem }
         return out.merging(extra) { $1 }
     }
@@ -95,6 +106,9 @@ final class SorasSettings {
         case "bitrate":
             guard let v = r["value"] as? Int else { return "Enter a number" }
             draft.setKbps(v)
+        case "cellBitrate":
+            guard let v = r["value"] as? Int else { return "Enter a number" }
+            draft.setKbps(v, cellular: true)
         case "codec":
             guard ["auto", "hevc", "h264"].contains(text) else { return "This choice does not exist" }
             draft.codec = text
@@ -111,12 +125,13 @@ final class SorasSettings {
         if draft.width != saved.width || draft.height != saved.height { s.insert("resolution") }
         if draft.fps != saved.fps { s.insert("fps") }
         if draft.kbps != saved.kbps { s.insert("bitrate") }
+        if draft.cellKbps != saved.cellKbps { s.insert("cellBitrate") }
         if draft.codec != saved.codec { s.insert("codec") }
         if draft.swapAltWin != saved.swapAltWin { s.insert("swapAltWin") }
         return s
     }
 
-    private func state(_ streaming: Bool) -> [String: Any] {
+    private func state(_ host: Host) -> [String: Any] {
         let changed = dirty()
         func item(_ key: String, _ type: String, _ title: String, _ summary: String, _ more: [String: Any]) -> [String: Any] {
             var i: [String: Any] = ["k": key, "t": type, "title": title, "sum": summary, "en": true]
@@ -138,15 +153,18 @@ final class SorasSettings {
                  list([("3456x2234", "3456 × 2234 (MacBook Pro 16)"), ("3840x2160", "3840 × 2160"), ("2560x1600", "2560 × 1600"),
                        ("1920x1200", "1920 × 1200"), ("1920x1080", "1920 × 1080")], "\(draft.width)x\(draft.height)", custom: "res")),
             item("fps", "list", "Frame rate", quit, list([("120", "120"), ("90", "90"), ("60", "60")], "\(draft.fps)", custom: "fps")),
-            item("bitrate", "seek", "Bitrate", "Lower it when the iPhone is on cellular and the picture stutters.",
+            item("bitrate", "seek", "Bitrate on Wi-Fi", "",
                  ["v": draft.kbps, "min": SorasStream.kbpsRange.lowerBound, "max": SorasStream.kbpsRange.upperBound,
+                  "step": 1_000, "div": 1_000, "suffix": "Mbps"]),
+            item("cellBitrate", "seek", "Bitrate on cellular", "Lower it when the picture stutters away from home.",
+                 ["v": draft.cellKbps, "min": SorasStream.cellRange.lowerBound, "max": SorasStream.cellRange.upperBound,
                   "step": 1_000, "div": 1_000, "suffix": "Mbps"]),
             item("codec", "list", "Video codec", "Automatic takes AV1 when the PC and the Mac both have it, otherwise HEVC.",
                  list([("auto", "Automatic"), ("hevc", "HEVC"), ("h264", "H.264")], draft.codec)),
         ]
         let keys = [item("swapAltWin", "check", "Swap the Windows and Alt keys", "Option sends Windows, Command sends Alt.", ["v": draft.swapAltWin])]
-        return ["ok": true, "streaming": streaming, "dirty": changed.count,
-                "restart": streaming && draft.needsRestart(from: saved),
+        return ["ok": true, "streaming": host.streaming, "dirty": changed.count,
+                "restart": host.streaming && draft.needsRestart(from: saved, cellular: host.cellular),
                 "cats": [["id": "category_video_settings", "title": "Stream", "items": stream], ["id": "category_input_settings", "title": "Keyboard", "items": keys]]]
     }
 }

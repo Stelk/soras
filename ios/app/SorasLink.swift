@@ -2,7 +2,26 @@
 // (the computer list, start and end). The Mac reaches them through the cable (usbmuxd), so they only
 // listen on 127.0.0.1. The messages are those of the Android app (VideoTap, AudioTap, InputTap, MacBrowse).
 
+import Network
 import UIKit
+
+private let logQueue = DispatchQueue(label: "soras.log")
+private let logFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("soras.log")
+
+/// Also into a file on the phone, since the cable that a test pulls carries the console too. Events only: no
+/// addresses, keys or clipboard text.
+func sorasLog(_ format: String, _ args: CVarArg...) {
+    let text = String(format: format, arguments: args)
+    NSLog("%@", text)
+    let line = Data("\(Date().formatted(.iso8601)) \(text)\n".utf8)
+    logQueue.async {
+        if let h = try? FileHandle(forWritingTo: logFile) {
+            defer { try? h.close() }
+            if let end = try? h.seekToEnd(), end < 1 << 20 { try? h.write(contentsOf: line); return }
+        }
+        try? line.write(to: logFile)   // (new, or begun again after 1 MB)
+    }
+}
 
 /// What Soras on the Mac may ask of the app's own computer list (MainFrameViewController)
 @objc protocol SorasBrowser: AnyObject {
@@ -37,6 +56,10 @@ final class SorasLink: NSObject {
     private let state = NSLock()
     private var streaming = false, streamHost = "", streamApp = 0
     private var restart: UUID?            // the stream is being started again with new settings
+    private var comeback = Comeback()
+    private var cellular = false, online = true, streamCellular = false
+    private var minute = (ticks: 0, seconds: 0, frames: 0, lost: 0)   // for the log line of long tests
+    private var networkSince: UInt64 = 0, macSeen = Wire.now()
     private var pads = Pads()
     private var swapAltWin = SorasStream.saved().swapAltWin, macAV1 = true
     private var starting: [String: Any]?   // the Mac waits for the result of this start
@@ -48,6 +71,10 @@ final class SorasLink: NSObject {
 
     private let video = Link(), audio = Link(), control = Link()
     private var servers: [LoopbackServer] = []
+    private let curtain = SorasCurtain()
+    private let path = NWPathMonitor()
+    private let recovery = DispatchQueue(label: "soras.recovery", qos: .userInitiated)
+    private var clock: DispatchSourceTimer?
     private let work = DispatchQueue(label: "soras.browse", qos: .userInitiated, attributes: .concurrent)
 
     private override init() {
@@ -73,6 +100,8 @@ final class SorasLink: NSObject {
         }
         /// Returns once no thread is writing to it any more, so the server may close it. False when a newer one took over.
         @discardableResult func close(_ old: Int32) -> Bool { lock.withLock { if fd == old { fd = -1; return true }; return false } }
+
+        var connected: Bool { lock.withLock { fd >= 0 } }
 
         func use<T>(_ body: (Int32) -> T) -> T? { lock.withLock { fd >= 0 ? body(fd) : nil } }
 
@@ -110,6 +139,20 @@ final class SorasLink: NSObject {
         for name in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(open), name: name, object: nil)
         }
+        path.pathUpdateHandler = { [self] p in
+            let cell = p.usesInterfaceType(.cellular) && !p.usesInterfaceType(.wifi), on = p.status == .satisfied
+            state.withLock {
+                if on && cell != cellular { sorasLog("Soras: on %@", cell ? "cellular" : "Wi-Fi"); cellular = cell; networkSince = Wire.now() }
+                if on != online { sorasLog("Soras: network %@", on ? "there" : "gone") }
+                online = on
+            }
+        }
+        path.start(queue: recovery)
+        let t = DispatchSource.makeTimerSource(queue: recovery)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        clock = t
         center.addObserver(self, selector: #selector(background), name: UIApplication.didEnterBackgroundNotification, object: nil)
         open()
     }
@@ -119,7 +162,7 @@ final class SorasLink: NSObject {
         UIApplication.shared.isIdleTimerDisabled = true
         guard !running else { return changed() }
         running = true
-        for s in servers { if let problem = s.start() { NSLog("Soras: %@", problem) } }
+        for s in servers { if let problem = s.start() { sorasLog("Soras: %@", problem) } }
     }
 
     /// iOS takes the sockets back while the app is away, so they are closed now and opened again on return
@@ -131,7 +174,8 @@ final class SorasLink: NSObject {
     // MARK: video and sound, called from Moonlight's own threads
 
     private func serveVideo(_ fd: Int32) {
-        NSLog("Soras: video connected")
+        sorasLog("Soras: video connected")
+        defer { sorasLog("Soras: video link ended") }
         video.open(fd)
         Link.waitForEnd(fd) {
             // The PC sends nothing while its screen stands still, so a Mac that connects then would wait
@@ -178,8 +222,12 @@ final class SorasLink: NSObject {
 
     /// Moonlight prepares a stream: it gets Soras's own settings, since the Mac's screen and decoder count
     func prepare(_ stream: StreamConfiguration, host: String, app: Int) {
-        let s = SorasStream.saved()
-        let av1 = state.withLock { streamHost = host; streamApp = app; config = s; return macAV1 }
+        let (s, av1) = state.withLock { () -> (SorasStream, Bool) in
+            let s = SorasStream.saved().on(cellular: cellular)
+            streamHost = host; streamApp = app; config = s; streamCellular = cellular
+            if starting?["recover"] == nil { comeback = Comeback() }   // something else is started: nothing to go back to
+            return (s, macAV1)
+        }
         stream.width = Int32(s.width)
         stream.height = Int32(s.height)
         stream.frameRate = Int32(s.fps)
@@ -191,22 +239,144 @@ final class SorasLink: NSObject {
     }
 
     func streamStarted() {
+        state.withLock { comeback = Comeback(host: streamHost, app: streamApp); macSeen = Wire.now() }
         setStreaming(true)
         // the new session knows none of the controllers the Mac told about before
         state.withLock { pads }.arrived.values.forEach(Self.sendArrival)
-        if var out = takeStart(), out["restart"] == nil { out["result"] = "started"; answer(13, out) }
+        if var out = takeStart(), out["restart"] == nil, out["recover"] == nil { out["result"] = "started"; answer(13, out) }
+    }
+
+    /// The stream broke off by itself. True when it is started again, so nobody needs to be told.
+    func streamBroke() -> Bool {
+        state.withLock {
+            guard comeback.host != nil, restart == nil else { return false }
+            if comeback.since == nil { comeback.since = Wire.now() }
+            starting = nil
+            return true
+        }
+    }
+
+    /// It ended because somebody wanted it to: on the PC, or with a swipe on the phone
+    func streamLeft() {
+        state.withLock { comeback = Comeback() }
+        sendConfig()
     }
 
     /// True when the Mac asked for this stream: it shows the reason, so the phone need not
     func streamFailed(_ message: String) -> Bool {
-        guard takeStart() != nil else { return false }
+        guard let start = takeStart() else { return false }
+        if start["recover"] != nil { sorasLog("Soras: not back yet: %@", message); return true }   // tick tries again
         answer(13, ["type": "error", "message": message])
         return true
     }
 
     private func takeStart() -> [String: Any]? { state.withLock { let s = starting; starting = nil; return s } }
 
-    func streamEnded() { setStreaming(false) }
+    func streamEnded() {
+        state.withLock {   // (iOS took the app off the screen: the stream goes on when it is back)
+            if streaming, comeback.host != nil, comeback.since == nil, restart == nil { comeback.since = Wire.now() }
+        }
+        setStreaming(false)
+    }
+
+    // MARK: getting a broken stream back
+
+    /// The stream to return to. The PC keeps its session, so the running app goes on where it was.
+    private struct Comeback {
+        var host: String?, app = 0
+        var since: UInt64?          // broken since then; nil while the stream runs
+        var tried: UInt64?          // a start is under way since then
+        var next: UInt64 = 0, tries = 0
+    }
+    private static let second: UInt64 = 1_000_000_000
+
+    /// Once a second, on the recovery queue
+    private func tick() {
+        let now = Wire.now(), s = Self.second
+        let linked = control.connected
+        logMinute(linked)
+        DispatchQueue.main.async { self.curtain.tick(linked: linked) }
+        guard let browser else { return }
+        let (on, back, busy) = state.withLock { () -> (Bool, Comeback, Bool) in
+            if linked { macSeen = now }
+            return (streaming, comeback, restart != nil)
+        }
+        if busy { return }
+        if on {
+            // no Mac for two minutes: the PC need not send pictures to nobody (and use up cellular data)
+            let alone = state.withLock { now - macSeen > 120 * s }
+            // another network: the old connection would only break off after a while, and the bitrate differs
+            let moved = state.withLock { online && cellular != streamCellular && now - networkSince > 3 * s }
+            guard back.host != nil, alone || moved else { return }
+            sorasLog("Soras: %@", alone ? "the Mac is gone, pausing the stream" : "the network changed, connecting again")
+            state.withLock { comeback.since = now }
+            return DispatchQueue.main.sync { browser.sorasCloseStream() }
+        }
+        guard let host = back.host, let since = back.since else { return }
+        if now - since > 1800 * s { return giveUp(nil) }
+        if let tried = back.tried {
+            if state.withLock({ starting != nil }) {
+                if now - tried < 30 * s { return }
+                _ = takeStart()
+                DispatchQueue.main.sync { browser.sorasCloseStream() }
+            }
+            return state.withLock {
+                comeback.tried = nil
+                comeback.tries += 1
+                comeback.next = now + UInt64(min(comeback.tries, 5)) * s
+            }
+        }
+        guard linked, now >= back.next, state.withLock({ online }) else { return }
+        enum Next { case wait, start, stop(String) }
+        let next: Next = DispatchQueue.main.sync {
+            guard browser.sorasReady() else { return .wait }
+            switch browser.sorasProblem(host, app: back.app, quitOther: false)?["result"] as? String {
+            case nil: break
+            case "busy", "noComputer", "notPaired": return .stop("The stream broke off, and the PC now runs something else")
+            default: return .wait
+            }
+            let running = browser.sorasHosts().first { $0["uuid"] as? String == host }?["running"] as? Int
+            return running == back.app ? .start : .stop("The stream broke off, and the session on the PC has ended")
+        }
+        switch next {
+        case .wait: return
+        case .stop(let why): return giveUp(why)
+        case .start: break
+        }
+        let go = state.withLock { () -> Bool in
+            guard comeback.since != nil, starting == nil else { return false }   // ("end session" came in between)
+            comeback.tried = now
+            starting = ["recover": true]
+            return true
+        }
+        guard go else { return }
+        sorasLog("Soras: going back to the stream, try %d", back.tries + 1)
+        DispatchQueue.main.sync { browser.sorasStart(host, app: back.app) }
+    }
+
+    /// Heat, battery and lost frames once a minute, to judge a long session by
+    private func logMinute(_ linked: Bool) {
+        let m = state.withLock { () -> (ticks: Int, seconds: Int, frames: Int, lost: Int)? in
+            minute.ticks += 1
+            guard minute.ticks >= 60 else { return nil }
+            defer { minute = (0, 0, 0, 0) }
+            return minute
+        }
+        guard let m else { return }
+        let heat = ["normal", "fair", "serious", "critical"][min(ProcessInfo.processInfo.thermalState.rawValue, 3)]
+        DispatchQueue.main.async {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            sorasLog("Soras: minute: heat %@, battery %d%%, frames %d in %d s, lost %d, Mac %@", heat,
+                  Int(UIDevice.current.batteryLevel * 100), m.frames, m.seconds, m.lost, linked ? "there" : "gone")
+        }
+    }
+
+    private func giveUp(_ why: String?) {
+        sorasLog("Soras: not going back to the stream. %@", why ?? "It broke off too long ago")
+        state.withLock { comeback = Comeback() }
+        sendConfig()
+        if let why { answer(13, ["type": "error", "message": why]) }
+    }
 
     private func setStreaming(_ on: Bool) {
         let was: Bool = state.withLock { let w = streaming; streaming = on; return w }
@@ -215,7 +385,8 @@ final class SorasLink: NSObject {
     }
 
     private func sendConfig() {
-        let (c, on) = state.withLock { (config, streaming) }
+        // (while a broken stream is on its way back it still counts as running: the Mac keeps the last picture)
+        let (c, on) = state.withLock { (config, streaming || comeback.since != nil) }
         var b = [UInt8](repeating: 0, count: 14)
         b[0] = 4
         Wire.put(UInt16(c.width), into: &b, at: 1)
@@ -237,6 +408,7 @@ final class SorasLink: NSObject {
 
     /// Once a second, from the video thread. Host latencies in 0.1 ms.
     func sendStats(rtt: Int, variance: Int, host: Int, hostMin: Int, hostMax: Int, received: Int, lost: Int) {
+        state.withLock { minute.seconds += 1; minute.frames += received; minute.lost += lost }
         var b = [UInt8](repeating: 0, count: 17)
         func put(_ v: Int, _ at: Int) { Wire.put(UInt16(clamping: v), into: &b, at: at) }
         b[0] = 10; put(hostMin, 1); put(hostMax, 3)
@@ -277,7 +449,7 @@ final class SorasLink: NSObject {
     private static let bodies: [UInt8: Int] = [1: 4, 2: 4, 3: 2, 4: 2, 5: 17, 6: 10, 7: 2, 8: 10, 9: 1, 12: 0, 14: 8, 16: 0, 17: 5, 18: 1]
 
     private func serveControl(_ fd: Int32, _ live: () -> Bool) {
-        NSLog("Soras: control connected")
+        sorasLog("Soras: control connected")
         control.open(fd)
         var held = Held()
         defer {
@@ -306,7 +478,7 @@ final class SorasLink: NSObject {
                 guard n <= 16 << 20, let b = n == 0 ? [] : Wire.readFully(fd, n) else { return }
                 body = b
             } else {
-                NSLog("Soras: unknown message %d", Int(type))
+                sorasLog("Soras: unknown message %d", Int(type))
                 return
             }
             switch type {
@@ -323,10 +495,11 @@ final class SorasLink: NSObject {
                     let old = SorasStream.saved()
                     var new = old
                     guard new.setSize(Int(size.0), Int(size.1)), new.setFps(Int(fps)) else { return sendConfig() }
-                    new.setKbps(Int(kbps))
+                    let cell = state.withLock { cellular }
+                    new.setKbps(Int(kbps), cellular: cell)
                     new.save()
                     // the Mac waits for a restart, so there is one even when nothing changed
-                    if !restartStream(quit: new.needsQuit(from: old)) { state.withLock { config = new }; sendConfig() }
+                    if !restartStream(quit: new.needsQuit(from: old)) { state.withLock { config = new.on(cellular: cell) }; sendConfig() }
                 }
             case 11:
                 let request = (try? JSONSerialization.jsonObject(with: Data(body))) as? [String: Any] ?? [:]
@@ -396,10 +569,11 @@ final class SorasLink: NSObject {
     // MARK: settings
 
     private func settingsHost() -> SorasSettings.Host {
-        .init(streaming: state.withLock { streaming }) { [self] new, old in
+        let cell = state.withLock { cellular }
+        return .init(streaming: state.withLock { streaming }, cellular: cell) { [self] new, old in
             state.withLock { swapAltWin = new.swapAltWin }
-            if new.needsRestart(from: old), restartStream(quit: new.needsQuit(from: old)) { return true }
-            if !state.withLock({ streaming }) { state.withLock { config = new }; sendConfig() }
+            if new.needsRestart(from: old, cellular: cell), restartStream(quit: new.needsQuit(from: old)) { return true }
+            if !state.withLock({ streaming }) { state.withLock { config = new.on(cellular: cell) }; sendConfig() }
             return false
         }
     }
@@ -409,7 +583,7 @@ final class SorasLink: NSObject {
         let id = UUID()
         let (on, host, app) = state.withLock { () -> (Bool, String, Int) in
             let go = streaming && restart == nil
-            if go { restart = id }
+            if go { restart = id; comeback = Comeback() }
             return (go, streamHost, streamApp)
         }
         guard on, let browser else { return false }
@@ -433,11 +607,16 @@ final class SorasLink: NSObject {
     }
 
     private func endSession() {
-        let (on, host) = state.withLock { restart = nil; return (streaming, streamHost) }
+        let (on, host) = state.withLock { () -> (Bool, String) in
+            let on = streaming || comeback.since != nil
+            restart = nil
+            comeback = Comeback()
+            return (on, streamHost)
+        }
         control.send([12, on ? 1 : 0])
         guard on, let browser else { return }
         DispatchQueue.main.async { browser.sorasCloseStream() }
-        work.async { self.control.send([12, browser.sorasQuit(host) ? 2 : 3]); self.changed() }
+        work.async { self.control.send([12, browser.sorasQuit(host) ? 2 : 3]); self.sendConfig(); self.changed() }
     }
 
     private func browse(_ r: [String: Any]) {
