@@ -22,21 +22,28 @@ import UIKit
     func sorasQuit(_ host: String) -> Bool
     /// Leaves the stream's screen. Main thread.
     func sorasCloseStream()
+    /// The PC's clipboard text, nil when it gave none; never on the main thread.
+    func sorasClipboard(_ host: String) -> String?
+    /// True when the PC took the text; never on the main thread.
+    func sorasSetClipboard(_ host: String, text: String) -> Bool
 }
 
 @objcMembers
 final class SorasLink: NSObject {
     static let shared = SorasLink()
 
-    /// The stream the Mac gets: its own screen, at the bitrate that met the latency target over USB 2
-    static let width: Int32 = 3456, height: Int32 = 2234, fps: Int32 = 120, kbps: Int32 = 80_000
-
     weak var browser: SorasBrowser?
 
     private let state = NSLock()
-    private var streaming = false, streamHost = ""
+    private var streaming = false, streamHost = "", streamApp = 0
+    private var restart: UUID?            // the stream is being started again with new settings
+    private var pads = Pads()
+    private var swapAltWin = SorasStream.saved().swapAltWin, macAV1 = true
     private var starting: [String: Any]?   // the Mac waits for the result of this start
-    private var config = (width: SorasLink.width, height: SorasLink.height, fps: SorasLink.fps, kbps: SorasLink.kbps)
+    private var config = SorasStream.saved()
+    private let settings = SorasSettings()
+    private let settingsQueue = DispatchQueue(label: "soras.settings", qos: .userInitiated)
+    private let clipboardQueue = DispatchQueue(label: "soras.clipboard", qos: .userInitiated)
     private var wantsHosts = false, pushQueued = false, running = false
 
     private let video = Link(), audio = Link(), control = Link()
@@ -64,8 +71,8 @@ final class SorasLink: NSObject {
             setsockopt(new, SOL_SOCKET, SO_SNDTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
             lock.withLock { fd = new; needKey = true; asked = 0 }
         }
-        /// Returns once no thread is writing to it any more, so the server may close it
-        func close(_ old: Int32) { lock.withLock { if fd == old { fd = -1 } } }
+        /// Returns once no thread is writing to it any more, so the server may close it. False when a newer one took over.
+        @discardableResult func close(_ old: Int32) -> Bool { lock.withLock { if fd == old { fd = -1; return true }; return false } }
 
         func use<T>(_ body: (Int32) -> T) -> T? { lock.withLock { fd >= 0 ? body(fd) : nil } }
 
@@ -169,13 +176,25 @@ final class SorasLink: NSObject {
 
     // MARK: the stream's state
 
-    func streamWillStart(_ host: String, width: Int32, height: Int32, fps: Int32, kbps: Int32) {
-        state.withLock { streamHost = host; config = (width, height, fps, kbps) }
+    /// Moonlight prepares a stream: it gets Soras's own settings, since the Mac's screen and decoder count
+    func prepare(_ stream: StreamConfiguration, host: String, app: Int) {
+        let s = SorasStream.saved()
+        let av1 = state.withLock { streamHost = host; streamApp = app; config = s; return macAV1 }
+        stream.width = Int32(s.width)
+        stream.height = Int32(s.height)
+        stream.frameRate = Int32(s.fps)
+        stream.bitRate = Int32(s.kbps)
+        var formats = VIDEO_FORMAT_H264
+        if s.codec != "h264" { formats |= VIDEO_FORMAT_H265 }
+        if s.codec == "auto" && av1 { formats |= VIDEO_FORMAT_AV1_MAIN8 }
+        stream.supportedVideoFormats = Int32(formats)
     }
 
     func streamStarted() {
         setStreaming(true)
-        if var out = takeStart() { out["result"] = "started"; answer(13, out) }
+        // the new session knows none of the controllers the Mac told about before
+        state.withLock { pads }.arrived.values.forEach(Self.sendArrival)
+        if var out = takeStart(), out["restart"] == nil { out["result"] = "started"; answer(13, out) }
     }
 
     /// True when the Mac asked for this stream: it shows the reason, so the phone need not
@@ -208,6 +227,14 @@ final class SorasLink: NSObject {
         control.send(b)
     }
 
+    /// Rumble for the controller on the Mac: type 1 the two motors, 2 the triggers
+    func sendRumble(_ type: UInt8, controller: UInt16, a: UInt16, b: UInt16) {
+        var m: [UInt8] = [type, UInt8(truncatingIfNeeded: controller), 0, 0, 0, 0]
+        Wire.put(a, into: &m, at: 2)
+        Wire.put(b, into: &m, at: 4)
+        control.send(m)
+    }
+
     /// Once a second, from the video thread. Host latencies in 0.1 ms.
     func sendStats(rtt: Int, variance: Int, host: Int, hostMin: Int, hostMax: Int, received: Int, lost: Int) {
         var b = [UInt8](repeating: 0, count: 17)
@@ -221,7 +248,9 @@ final class SorasLink: NSObject {
     // MARK: control
 
     private func answer(_ type: UInt8, _ json: [String: Any]) {
-        guard let body = try? JSONSerialization.data(withJSONObject: json) else { return }
+        if let body = try? JSONSerialization.data(withJSONObject: json) { send(type, body) }
+    }
+    private func send(_ type: UInt8, _ body: Data) {
         var b = [type, 0, 0, 0, 0]
         Wire.put(UInt32(body.count), into: &b, at: 1)
         control.send(b + [UInt8](body))
@@ -252,9 +281,14 @@ final class SorasLink: NSObject {
         control.open(fd)
         var held = Held()
         defer {
-            control.close(fd)
-            // the cable was pulled with a key or button down: without this it would stay down on the PC
-            if state.withLock({ streaming }) {
+            let last = control.close(fd)
+            // the cable was pulled with a key, button or stick held: without this it would stay so on the PC
+            // (not when the Mac is already back: what it holds and has connected now comes over the new link)
+            if last {
+                let gone = state.withLock { let p = pads; pads = Pads(); return p }
+                if state.withLock({ streaming }) { for n in gone.arrived.keys { LiSendMultiControllerEvent(n, 0, 0, 0, 0, 0, 0, 0, 0) } }
+            }
+            if last, state.withLock({ streaming }) {
                 for k in held.keys { LiSendKeyboardEvent(k, CChar(KEY_ACTION_UP), 0) }
                 for b in held.buttons { LiSendMouseButtonEvent(CChar(BUTTON_ACTION_RELEASE), b) }
             }
@@ -280,9 +314,27 @@ final class SorasLink: NSObject {
             case 13:
                 let request = (try? JSONSerialization.jsonObject(with: Data(body))) as? [String: Any] ?? [:]
                 work.async { self.browse(request) }
-            case 15: control.send([16, 0])   // the clipboard is not passed on yet
             case 1, 2, 3, 4, 7, 14: if state.withLock({ streaming }) { input(type, body, &held) }
-            default: break                   // controllers and settings come with milestone 4
+            case 5, 6: gamepad(type, body)
+            case 8:
+                let size = (Wire.get(UInt16.self, from: body, at: 0), Wire.get(UInt16.self, from: body, at: 2))
+                let fps = Wire.get(UInt16.self, from: body, at: 4), kbps = Wire.get(UInt32.self, from: body, at: 6)
+                settingsQueue.async { [self] in
+                    let old = SorasStream.saved()
+                    var new = old
+                    guard new.setSize(Int(size.0), Int(size.1)), new.setFps(Int(fps)) else { return sendConfig() }
+                    new.setKbps(Int(kbps))
+                    new.save()
+                    // the Mac waits for a restart, so there is one even when nothing changed
+                    if !restartStream(quit: new.needsQuit(from: old)) { state.withLock { config = new }; sendConfig() }
+                }
+            case 11:
+                let request = (try? JSONSerialization.jsonObject(with: Data(body))) as? [String: Any] ?? [:]
+                settingsQueue.async { self.answer(11, self.settings.handle(request, self.settingsHost())) }
+            case 15: clipboardQueue.async { self.control.send([16, self.clipboard { $0.sorasSetClipboard($1, text: String(decoding: body, as: UTF8.self)) } == true ? 1 : 0]) }
+            case 16: clipboardQueue.async { if let text = self.clipboard({ $0.sorasClipboard($1) }) ?? nil, !text.isEmpty, text.utf8.count <= 16 << 20 { self.send(15, Data(text.utf8)) } }
+            case 18: state.withLock { macAV1 = body[0] != 0 }
+            default: break                   // 9 is not used any more; 17, the split screen, is not on the iPhone
             }
         }
     }
@@ -294,9 +346,15 @@ final class SorasLink: NSObject {
         func i16(_ at: Int) -> Int16 { Wire.get(Int16.self, from: b, at: at) }
         switch type {
         case 1:
-            let key = i16(2)
-            if Int32(b[0]) == KEY_ACTION_DOWN { held.keys.insert(key) } else { held.keys.remove(key) }
-            LiSendKeyboardEvent(key, CChar(bitPattern: b[0]), CChar(bitPattern: b[1]))
+            var key = i16(2), modifiers = b[1]
+            let down = Int32(b[0]) == KEY_ACTION_DOWN
+            if state.withLock({ swapAltWin }) {
+                let other: [UInt8: UInt8] = [0xA4: 0x5B, 0xA5: 0x5C, 0x5B: 0xA4, 0x5C: 0xA5]   // left and right Alt, Windows
+                if let k = other[b[3]] { key = Int16(bitPattern: UInt16(b[2]) << 8 | UInt16(k)) }
+                modifiers = modifiers & ~0x0C | (modifiers & 0x04) << 1 | (modifiers & 0x08) >> 1
+            }
+            if down { held.keys.insert(key) } else { held.keys.remove(key) }
+            LiSendKeyboardEvent(key, CChar(bitPattern: b[0]), CChar(bitPattern: modifiers))
         case 2: LiSendMouseMoveEvent(i16(0), i16(2))
         case 3:
             let button = Int32(b[1])
@@ -308,8 +366,74 @@ final class SorasLink: NSObject {
         }
     }
 
-    private func endSession() {
+    private struct Pads { var arrived: [UInt8: [UInt8]] = [:] }   // controller number → its arrival message
+
+    /// The Mac's controllers. Their arrival is kept for a stream that starts later.
+    private func gamepad(_ type: UInt8, _ b: [UInt8]) {
+        let mask = Wire.get(UInt16.self, from: b, at: 1)
+        let on = state.withLock {
+            if type == 6 { pads.arrived[b[0]] = b }
+            else if b[0] < 16 && mask & (1 << UInt16(b[0])) == 0 { pads.arrived[b[0]] = nil }   // unplugged
+            return streaming
+        }
+        guard on else { return }
+        if type == 6 { return Self.sendArrival(b) }
+        func i16(_ at: Int) -> Int16 { Wire.get(Int16.self, from: b, at: at) }
+        LiSendMultiControllerEvent(b[0], mask, Wire.get(Int32.self, from: b, at: 3), b[7], b[8], i16(9), i16(11), i16(13), i16(15))
+    }
+
+    private static func sendArrival(_ b: [UInt8]) {
+        LiSendControllerArrivalEvent(b[0], Wire.get(UInt16.self, from: b, at: 1), b[3], Wire.get(UInt32.self, from: b, at: 4), Wire.get(UInt16.self, from: b, at: 8))
+    }
+
+    /// Runs with the PC of the running stream; nil when there is none. One at a time and in order.
+    private func clipboard<T>(_ body: (SorasBrowser, String) -> T) -> T? {
         let (on, host) = state.withLock { (streaming, streamHost) }
+        guard on, let browser else { return nil }
+        return body(browser, host)
+    }
+
+    // MARK: settings
+
+    private func settingsHost() -> SorasSettings.Host {
+        .init(streaming: state.withLock { streaming }) { [self] new, old in
+            state.withLock { swapAltWin = new.swapAltWin }
+            if new.needsRestart(from: old), restartStream(quit: new.needsQuit(from: old)) { return true }
+            if !state.withLock({ streaming }) { state.withLock { config = new }; sendConfig() }
+            return false
+        }
+    }
+
+    /// Starts the running stream again with the saved settings. False when none runs.
+    private func restartStream(quit: Bool) -> Bool {
+        let id = UUID()
+        let (on, host, app) = state.withLock { () -> (Bool, String, Int) in
+            let go = streaming && restart == nil
+            if go { restart = id }
+            return (go, streamHost, streamApp)
+        }
+        guard on, let browser else { return false }
+        work.async { [self] in
+            defer { state.withLock { if restart == id { restart = nil } } }
+            func fail(_ why: String) { answer(13, ["type": "error", "message": why]) }
+            DispatchQueue.main.sync { browser.sorasCloseStream() }
+            if quit, !browser.sorasQuit(host) { return fail("The PC did not end the session, so the stream was not started again") }
+            // the old stream needs a moment to close
+            for _ in 0..<20 {
+                Thread.sleep(forTimeInterval: 0.5)
+                guard state.withLock({ restart == id }) else { return }   // "end session" came in between
+                if DispatchQueue.main.sync(execute: { browser.sorasReady() }) {
+                    state.withLock { starting = ["type": "start", "host": host, "app": app, "restart": true] }
+                    return DispatchQueue.main.sync { browser.sorasStart(host, app: app) }
+                }
+            }
+            fail("The iPhone could not start the stream again")
+        }
+        return true
+    }
+
+    private func endSession() {
+        let (on, host) = state.withLock { restart = nil; return (streaming, streamHost) }
         control.send([12, on ? 1 : 0])
         guard on, let browser else { return }
         DispatchQueue.main.async { browser.sorasCloseStream() }

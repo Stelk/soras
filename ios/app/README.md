@@ -4,11 +4,12 @@
 PC's stream and passes it on to Soras on the Mac through the cable. It shows no picture and plays no sound itself.
 
 - `SorasLink.swift`: the three links to the Mac (video, sound, control)
+- `SorasSettings.swift`: the settings the Mac shows and changes
 - `moonlight-ios.patch`: the changes to Moonlight's own files, for the commit named in `setup.sh`
 - `setup.sh`: gets the source and libraries into `moonlight-ios/` at the top of the repository (ignored by git)
 - `build.sh [device ID]`: builds, installs and opens the app
 
-After changing Moonlight's files, save them with `git -C moonlight-ios diff > ios/app/moonlight-ios.patch`.
+After changing Moonlight's files, save them with `git -C moonlight-ios diff --ignore-submodules=dirty > ios/app/moonlight-ios.patch`.
 
-The stream is always 3456×2234 at 120 Hz and 80 Mbps. The codec setting decides between AV1 ("Auto"), HEVC and H.264.
-The Mac's keyboard and mouse control the PC. Controllers, settings and the clipboard are not passed on yet.
+The Mac's keyboard, mouse, controllers (with rumble) and clipboard text reach the PC. Resolution, frame rate, bitrate and
+codec are changed from the Mac (`SorasSettings.swift`). The split screen is not on the iPhone.

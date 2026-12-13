@@ -31,14 +31,16 @@ index 3cf5110..16ec825 100644
  @property (atomic, nullable, retain) NSData *serverCert;
  @property (atomic, nullable, retain) NSString *address;
 diff --git a/Limelight/Input/Moonlight-Bridging-Header.h b/Limelight/Input/Moonlight-Bridging-Header.h
-index 1b2cb5d..d434c40 100644
+index 1b2cb5d..4c9389c 100644
 --- a/Limelight/Input/Moonlight-Bridging-Header.h
 +++ b/Limelight/Input/Moonlight-Bridging-Header.h
-@@ -2,3 +2,4 @@
+@@ -2,3 +2,6 @@
  //  Use this file to import your target's public headers that you would like to expose to Swift.
  //
  
 +#include "Limelight.h"
++#import <Foundation/Foundation.h>
++#import "StreamConfiguration.h"
 diff --git a/Limelight/Limelight-Info.plist b/Limelight/Limelight-Info.plist
 index d3b1463..f8069da 100644
 --- a/Limelight/Limelight-Info.plist
@@ -61,11 +63,47 @@ index d3b1463..f8069da 100644
  	<key>UIApplicationSupportsIndirectInputEvents</key>
  	<true/>
  	<key>UILaunchStoryboardName</key>
+diff --git a/Limelight/Network/HttpManager.h b/Limelight/Network/HttpManager.h
+index c7d6390..4fcfde5 100644
+--- a/Limelight/Network/HttpManager.h
++++ b/Limelight/Network/HttpManager.h
+@@ -29,6 +29,7 @@
+ - (NSURLRequest*) newQuitAppRequest;
+ - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString*)appId;
+ - (void) executeRequestSynchronously:(HttpRequest*)request;
++@property (nonatomic, readonly) NSInteger lastStatusCode;   // Soras: of the last raw request, 0 without an answer
+ - (NSData*) executeRawRequestWithPath:(NSString*)path
+                                 query:(NSString*)query
+                              useHttps:(BOOL)useHttps
 diff --git a/Limelight/Network/HttpManager.m b/Limelight/Network/HttpManager.m
-index f596630..dc5a618 100644
+index f596630..9c62059 100644
 --- a/Limelight/Network/HttpManager.m
 +++ b/Limelight/Network/HttpManager.m
-@@ -355,7 +355,7 @@
+@@ -267,6 +267,8 @@
+     _requestPinnedCert = useHttps ? pinnedCert : nil;
+     _requestCertMismatch = NO;
+ 
++    __block NSInteger status = 0;
++    _lastStatusCode = 0;
+     Log(LOG_D, @"Making raw request: %@", url);
+     NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:sessionConfig delegate:self delegateQueue:nil];
+     [[urlSession dataTaskWithRequest:request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable taskError) {
+@@ -277,12 +279,14 @@
+         else {
+             Log(LOG_D, @"Received response: %@", response);
+             requestResp = data;
++            status = ((NSHTTPURLResponse*)response).statusCode;
+         }
+ 
+         dispatch_semaphore_signal(requestLock);
+     }] resume];
+ 
+     dispatch_semaphore_wait(requestLock, DISPATCH_TIME_FOREVER);
++    _lastStatusCode = status;
+     [urlSession invalidateAndCancel];
+ 
+     BOOL certMismatch = _requestCertMismatch;
+@@ -355,7 +359,7 @@
      // indicated by a negative version in the last field.
      int fps = (config.frameRate > 60 && ![config.appVersion containsString:@".-"]) ? 0 : config.frameRate;
      
@@ -74,7 +112,7 @@ index f596630..dc5a618 100644
                             _baseHTTPSURL, verb, _uniqueId,
                             config.appID,
                             config.width, config.height, fps,
-@@ -366,6 +366,7 @@
+@@ -366,6 +370,7 @@
                             SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(config.audioConfiguration),
                             config.gamepadMask, config.gamepadMask,
                             !config.multiController ? 1 : 0,
@@ -97,7 +135,7 @@ index e210369..27f5b7d 100644
      if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]) {
          host.pairState = pairStatus ? PairStatePaired : PairStateUnpaired;
 diff --git a/Limelight/Stream/Connection.m b/Limelight/Stream/Connection.m
-index cad9938..ab1fb60 100644
+index cad9938..3cadc02 100644
 --- a/Limelight/Stream/Connection.m
 +++ b/Limelight/Stream/Connection.m
 @@ -7,6 +7,7 @@
@@ -315,7 +353,23 @@ index cad9938..ab1fb60 100644
      }
  }
  
-@@ -469,8 +429,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
+@@ -343,6 +303,7 @@ void ClConnectionTerminated(int errorCode)
+ 
+ void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
+ {
++    [[SorasLink shared] sendRumble:1 controller:controllerNumber a:lowFreqMotor b:highFreqMotor];
+     [_callbacks rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
+ }
+ 
+@@ -359,6 +320,7 @@ void ClSetHdrMode(bool enabled)
+ 
+ void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
+ {
++    [[SorasLink shared] sendRumble:2 controller:controllerNumber a:leftTriggerMotor b:rightTriggerMotor];
+     [_callbacks rumbleTriggers:controllerNumber leftTrigger:leftTriggerMotor rightTrigger:rightTriggerMotor];
+ }
+ 
+@@ -469,8 +431,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
      _drCallbacks.setup = DrDecoderSetup;
      _drCallbacks.start = DrStart;
      _drCallbacks.stop = DrStop;
@@ -340,7 +394,7 @@ index e912b57..28df70c 100644
  
  @end
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index 89e25b3..b50888e 100644
+index 89e25b3..ad16fd5 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -26,6 +26,8 @@
@@ -362,29 +416,17 @@ index 89e25b3..b50888e 100644
  @implementation MainFrameViewController {
      NSOperationQueue* _opQueue;
      TemporaryHost* _selectedHost;
-@@ -771,6 +776,173 @@ static NSMutableSet* hostList;
+@@ -771,6 +776,191 @@ static NSMutableSet* hostList;
          VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) && (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0) {
          _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN10;
      }
 +    
 +    // Soras: the Mac shows the stream, so its screen and decoder count, not the phone's.
-+    // "Auto" offers AV1 first; choosing HEVC or H.264 in the settings leaves AV1 out.
-+    _streamConfig.width = 3456;
-+    _streamConfig.height = 2234;
-+    _streamConfig.frameRate = 120;
-+    _streamConfig.bitRate = 80000;
++    // The settings are Soras's own, changed from the Mac.
 +    _streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
 +    _streamConfig.playAudioOnPC = NO;
 +    _streamConfig.virtualDisplay = app.host.virtualDisplay;
-+    _streamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
-+    if (streamSettings.preferredCodec != CODEC_PREF_H264) {
-+        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
-+    }
-+    if (streamSettings.preferredCodec == CODEC_PREF_AUTO || streamSettings.preferredCodec == CODEC_PREF_AV1) {
-+        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
-+    }
-+    [[SorasLink shared] streamWillStart:app.host.uuid width:_streamConfig.width height:_streamConfig.height
-+                                    fps:_streamConfig.frameRate kbps:_streamConfig.bitRate];
++    [[SorasLink shared] prepare:_streamConfig host:app.host.uuid app:[app.id integerValue]];
 +}
 +
 +#pragma mark - Soras: the Mac browses this computer list
@@ -533,10 +575,40 @@ index 89e25b3..b50888e 100644
 +
 +- (void) sorasCloseStream {
 +    [self.navigationController popToRootViewControllerAnimated:NO];
++}
++
++- (NSData*) sorasClipboardRequest:(NSString*)uuid body:(NSData*)body {
++    TemporaryHost* host = [self sorasHost:uuid];
++    if (host == nil) {
++        return nil;
++    }
++    HttpManager* hMan = [[HttpManager alloc] initWithHost:host];
++    NSData* answer = [hMan executeRawRequestWithPath:@"/actions/clipboard" query:@"type=text" useHttps:YES postBody:body
++                                         contentType:@"text/plain" timeoutMs:10000 pinnedCert:host.serverCert error:nil];
++    if (hMan.lastStatusCode != 200) {
++        Log(LOG_W, @"Soras: the PC refused the clipboard (status %d)", (int)hMan.lastStatusCode);
++        return nil;
++    }
++    return answer;
++}
++
++- (NSString*) sorasClipboard:(NSString*)uuid {
++    NSData* answer = [self sorasClipboardRequest:uuid body:nil];
++    NSString* text = answer != nil ? [[NSString alloc] initWithData:answer encoding:NSUTF8StringEncoding] : nil;
++    // a PC without this request says "not found" in a page that arrives as if all was well
++    if ([text containsString:@"<root status_code="] && [text hasPrefix:@"<?xml"]) {
++        return nil;
++    }
++    return text;
++}
++
++- (BOOL) sorasSetClipboard:(NSString*)uuid text:(NSString*)text {
++    NSData* answer = [self sorasClipboardRequest:uuid body:[text dataUsingEncoding:NSUTF8StringEncoding]];
++    return answer != nil && answer.length == 0;
  }
  
  - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
-@@ -1123,6 +1295,7 @@ static NSMutableSet* hostList;
+@@ -1123,6 +1313,7 @@ static NSMutableSet* hostList;
      [self.collectionView addGestureRecognizer:cellLongPress];
  #endif
      
@@ -544,7 +616,7 @@ index 89e25b3..b50888e 100644
      [self retrieveSavedHosts];
      _discMan = [[DiscoveryManager alloc] initWithHosts:[hostList allObjects] andCallback:self];
          
-@@ -1346,6 +1519,7 @@ static NSMutableSet* hostList;
+@@ -1346,6 +1537,7 @@ static NSMutableSet* hostList;
  
  - (void)updateHosts {
      Log(LOG_I, @"Updating hosts...");
@@ -669,44 +741,48 @@ index ae3b970..5d040db 100644
          UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
                                                                         message:message
 diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
-index a2aca9f..5e4f04f 100644
+index a2aca9f..7c037a2 100644
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
-@@ -7,6 +7,9 @@
+@@ -7,6 +7,10 @@
  	objects = {
  
  /* Begin PBXBuildFile section */
 +		50A500000000000000000200 /* SorasLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000100 /* SorasLink.swift */; };
++		50A500000000000000000203 /* SorasSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000103 /* SorasSettings.swift */; };
 +		50A500000000000000000201 /* LoopbackServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000101 /* LoopbackServer.swift */; };
 +		50A500000000000000000202 /* Wire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A500000000000000000102 /* Wire.swift */; };
  		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
  		98181BED2791281100E43572 /* CoreMotion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BEC2791281100E43572 /* CoreMotion.framework */; };
  		9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */ = {isa = PBXBuildFile; fileRef = 9819CC13254F107A008A7C8E /* RelativeTouchHandler.m */; };
-@@ -197,6 +200,9 @@
+@@ -197,6 +201,10 @@
  /* End PBXCopyFilesBuildPhase section */
  
  /* Begin PBXFileReference section */
 +		50A500000000000000000100 /* SorasLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasLink.swift; path = ../ios/app/SorasLink.swift; sourceTree = SOURCE_ROOT; };
++		50A500000000000000000103 /* SorasSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SorasSettings.swift; path = ../ios/app/SorasSettings.swift; sourceTree = SOURCE_ROOT; };
 +		50A500000000000000000101 /* LoopbackServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LoopbackServer.swift; path = ../ios/usb-proof/Shared/LoopbackServer.swift; sourceTree = SOURCE_ROOT; };
 +		50A500000000000000000102 /* Wire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Wire.swift; path = ../ios/usb-proof/Shared/Wire.swift; sourceTree = SOURCE_ROOT; };
  		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
  		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
  		9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConnectionCallbacks.h; sourceTree = "<group>"; };
-@@ -572,6 +578,9 @@
+@@ -572,6 +580,10 @@
  				FB89461B19F646E200339C8A /* StreamManager.m */,
  				FB89461C19F646E200339C8A /* VideoDecoderRenderer.h */,
  				FB89461D19F646E200339C8A /* VideoDecoderRenderer.m */,
 +				50A500000000000000000100 /* SorasLink.swift */,
++				50A500000000000000000103 /* SorasSettings.swift */,
 +				50A500000000000000000101 /* LoopbackServer.swift */,
 +				50A500000000000000000102 /* Wire.swift */,
  				9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */,
  			);
  			path = Stream;
-@@ -941,6 +950,9 @@
+@@ -941,6 +953,10 @@
  				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
  				FB1A674D2131E65900507771 /* KeyboardSupport.m in Sources */,
  				FB89463219F646E200339C8A /* VideoDecoderRenderer.m in Sources */,
 +				50A500000000000000000200 /* SorasLink.swift in Sources */,
++				50A500000000000000000203 /* SorasSettings.swift in Sources */,
 +				50A500000000000000000201 /* LoopbackServer.swift in Sources */,
 +				50A500000000000000000202 /* Wire.swift in Sources */,
  				FB290D0419B2C406004C83CF /* AppDelegate.m in Sources */,

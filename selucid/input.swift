@@ -154,7 +154,7 @@ final class InputSender {
             case 15:   // the PC's clipboard text: u32 length, UTF-8
                 guard let h = read(4) else { return }
                 let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
-                guard n >= 0, n <= 1 << 20, let body = n == 0 ? [] : read(n) else { return }
+                guard n >= 0, n <= 16 << 20, let body = n == 0 ? [] : read(n) else { return }
                 if let text = String(bytes: body, encoding: .utf8) { DispatchQueue.main.async { self.onClipboard?(text) } }
             case 16:   // whether the PC took the text
                 guard let b = read(1) else { return }

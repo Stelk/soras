@@ -206,7 +206,7 @@ struct LauncherView: View {
                             .keyboardShortcut("4", modifiers: [])
                         }
                         ZStack(alignment: .top) {
-                            soft(ModeCard(title: T("Android Soras와 연결"), height: cardHeight(.phone),
+                            soft(ModeCard(title: T("휴대폰의 Soras와 연결"), height: cardHeight(.phone),
                                           grow: joined == .phone ? switchHeight : 0,
                                           enabled: m.starting == nil, onHover: { overPhone = $0 }) { m.choose(.phone) } icon: {
                                 PhoneMark(play: signs, blue: joined == .phone)

@@ -4,7 +4,7 @@ import SwiftUI
 
 // MARK: - The phone's computers, seen from the Mac
 //
-// "Android Soras와 연결" opens this window first: the computers and apps the Soras app on the
+// "휴대폰의 Soras와 연결" opens this window first: the computers and apps the Soras app on the
 // phone knows (its own list, pairing and settings), drawn like Moonlight's main window. A stream is
 // started from here, and it runs on the phone as always: only once it is running does the picture
 // window (main.swift startPhoneMode) take this window's place. The phone answers over the input
@@ -940,12 +940,12 @@ struct BrowsePage: View {
                 }
             } else if m.tooOld && !m.heard {
                 notice(symbol: "exclamationmark.arrow.circlepath", T("휴대폰의 Soras 앱이 응답하지 않습니다"),
-                       T("휴대폰에서 Soras 앱을 열거나, 최신 Soras Android를 설치해 주세요"), github: true, retry: true)
+                       T("휴대폰에서 Soras 앱을 열거나 최신 버전을 설치해 주세요"), github: true, retry: true)
             } else if !m.linked, let p = m.link?.problem, !p.isEmpty {
                 notice(symbol: "exclamationmark.triangle", p,
                        p == LauncherLink.notAllowed ? LauncherLink.allowSteps : LauncherLink.debuggingSteps)
             } else if !m.linked {
-                notice(symbol: "iphone.slash", PhoneSettingsModel.notLinked, T("Soras Android를 실행해 주세요"), github: true, retry: true)
+                notice(symbol: "iphone.slash", PhoneSettingsModel.notLinked, T("휴대폰에서 Soras를 실행해 주세요"), github: true, retry: true)
             } else if !m.heard {
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.small)

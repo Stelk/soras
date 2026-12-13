@@ -404,7 +404,7 @@ struct SettingsPanel: View {
                     Text(why).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     // no phone: what to do, a little dimmer, and where the Android app is
                     if why == PhoneSettingsModel.notLinked {
-                        Text(T("Soras Android를 실행해 주세요")).font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text(T("휴대폰에서 Soras를 실행해 주세요")).font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                 }
                 HStack(spacing: 8) {

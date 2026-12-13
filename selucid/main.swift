@@ -826,7 +826,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
     /// The phone's last settings: they can arrive while the first screen is still up
     private var lastConfig: PhoneConfig?
     private(set) var mode = AppMode.start
-    /// "Android Soras와 연결": the phone's computers and apps, before a stream (phone_browse.swift)
+    /// "휴대폰의 Soras와 연결": the phone's computers and apps, before a stream (phone_browse.swift)
     let browse = PhoneBrowseModel()
     /// The phone app's settings opened from that window (the picture window has its own)
     let browseSettings = ChromeModel()
